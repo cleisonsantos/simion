@@ -44,6 +44,10 @@ Os arquivos ficam em [**Releases**](https://github.com/cleisonsantos/simion/rele
 - As builds **não são assinadas** (não há certificado comercial). No Windows o
   SmartScreen pode pedir confirmação; no macOS use **botão direito → Abrir** ou
   `xattr -dr com.apple.quarantine /Applications/Simion.app`.
+- Quem instala o MSI por cima de uma versão antiga pode continuar vendo o **atalho
+  antigo sem ícone** por causa do cache de ícones do Explorer (o instalador novo está
+  correto — o CI valida `Icon Id` e `System.AppUserModel.ID` no pacote). Resolve com
+  `ie4uinit.exe -show` (ou reiniciar o Explorer); em instalação limpa não acontece.
 - O AppImage e os pacotes usam o OpenGL + X11/Wayland do sistema, como qualquer app
   desktop nativo. Em distros sem FUSE2, rode o AppImage com
   `--appimage-extract-and-run`.
