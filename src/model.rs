@@ -252,6 +252,7 @@ pub struct PageMeta {
     pub icon: String,
     pub favorite: bool,
     pub sort: i64,
+    pub created_at: i64,
     pub updated_at: i64,
 }
 
@@ -282,6 +283,7 @@ impl Page {
                 icon: String::new(),
                 favorite: false,
                 sort: 0,
+                created_at: 0,
                 updated_at: 0,
             },
             blocks: Vec::new(),
