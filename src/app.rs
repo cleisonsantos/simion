@@ -73,6 +73,7 @@ pub enum Action {
     ToggleFavorite(PageId),
     ToggleCollapsed(PageId),
     ToggleSidebar,
+    ToggleSidebarOrder,
     ToggleFormatBar,
     ToggleTheme,
     OpenSearch,
@@ -131,6 +132,8 @@ pub struct App {
     pub page: Page,
     pub current: Option<PageId>,
     pub collapsed: HashSet<PageId>,
+    pub sidebar_recent: bool,
+    pub absolute_edit_date: Option<bool>,
     pub drag_page: Option<PageId>,
     /// Row the sidebar should scroll into view on the next frame.
     pub sidebar_scroll_to: Option<PageId>,
@@ -363,6 +366,8 @@ impl App {
             page: Page::placeholder(),
             current: None,
             collapsed: HashSet::new(),
+            sidebar_recent: false,
+            absolute_edit_date: None,
             drag_page: None,
             sidebar_scroll_to: None,
             page_moves: PageMoveHistory::default(),
@@ -492,6 +497,8 @@ impl App {
             let _ = store.set_setting("collapsed_pages", &value);
         }
         self.collapsed = filtered;
+        self.sidebar_recent =
+            store.setting("sidebar_order").ok().flatten().as_deref() == Some("recent");
 
         let saved = store
             .setting("last_page")
@@ -1083,10 +1090,11 @@ impl App {
         let Some(id) = self.current else {
             return;
         };
-        self.page.meta.updated_at = unix_now();
         let Some(store) = self.store.as_mut() else {
             return;
         };
+        let previous_updated_at = self.page.meta.updated_at;
+        self.page.meta.updated_at = unix_now();
         match store.save_page(&self.page) {
             Ok(()) => {
                 self.dirty = false;
@@ -1098,7 +1106,10 @@ impl App {
                     meta.updated_at = self.page.meta.updated_at;
                 }
             }
-            Err(err) => self.toast(format!("Erro ao salvar: {err}")),
+            Err(err) => {
+                self.page.meta.updated_at = previous_updated_at;
+                self.toast(format!("Erro ao salvar: {err}"));
+            }
         }
     }
 
@@ -1795,6 +1806,19 @@ impl App {
             }
             Action::ToggleCollapsed(id) => self.toggle_collapsed(id),
             Action::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
+            Action::ToggleSidebarOrder => {
+                self.sidebar_recent = !self.sidebar_recent;
+                self.drag_page = None;
+                if let Some(store) = self.store.as_mut() {
+                    let value = if self.sidebar_recent {
+                        "recent"
+                    } else {
+                        "manual"
+                    };
+                    let _ = store.set_setting("sidebar_order", value);
+                }
+                ctx.request_repaint();
+            }
             Action::ToggleFormatBar => {
                 self.format_bar_visible = !self.format_bar_visible;
                 if let Some(store) = self.store.as_mut() {
@@ -2359,23 +2383,7 @@ pub(crate) fn format_check_time(ts: i64) -> String {
     if ts <= 0 {
         return "nunca".to_owned();
     }
-    // civil_from_days (Howard Hinnant).
-    let days = ts.div_euclid(86_400);
-    let secs = ts.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{day:02}/{month:02}/{year:04} {:02}:{:02} UTC",
-        secs / 3600,
-        secs % 3600 / 60
-    )
+    format!("{} UTC", crate::text::format_timestamp(ts, 0))
 }
 
 /// Encurta no meio, preservando o começo e o nome do arquivo.
@@ -3314,6 +3322,7 @@ mod tests {
             icon: String::new(),
             favorite: false,
             sort,
+            created_at: 0,
             updated_at: 0,
         }
     }
@@ -3372,6 +3381,36 @@ mod tests {
             app.store = Some(Store::open(&path).unwrap());
             app.boot();
             assert_eq!(app.format_bar_visible, visible);
+        }
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn sidebar_order_defaults_to_manual_and_survives_reopening() {
+        let (mut app, path, ..) = seeded_root_app("sidebar-order-setting");
+        let ctx = Context::default();
+        app.boot();
+        assert!(!app.sidebar_recent);
+        for (value, recent) in [("recent", true), ("manual", false)] {
+            app.drag_page = app.current;
+            app.apply_action(Action::ToggleSidebarOrder, &ctx);
+            assert_eq!(app.sidebar_recent, recent);
+            assert_eq!(app.drag_page, None);
+            assert_eq!(
+                app.store
+                    .as_ref()
+                    .unwrap()
+                    .setting("sidebar_order")
+                    .unwrap()
+                    .as_deref(),
+                Some(value)
+            );
+            drop(app);
+            app = App::blank();
+            app.store = Some(Store::open(&path).unwrap());
+            app.boot();
+            assert_eq!(app.sidebar_recent, recent);
         }
         drop(app);
         let _ = std::fs::remove_file(path);

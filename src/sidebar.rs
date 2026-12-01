@@ -1,5 +1,6 @@
 //! The left sidebar: search, favorites and the page tree.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{
@@ -38,6 +39,7 @@ impl App {
     pub fn sidebar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = self.palette;
         let current = self.current;
+        let recent = self.sidebar_recent;
         let pages = self.pages.clone();
         let collapsed = self.collapsed.clone();
         let children = self.children_map();
@@ -80,6 +82,21 @@ impl App {
                 );
                 if collapse.clicked() {
                     actions.push(Action::ToggleSidebar);
+                }
+                let order = widgets::icon_button(
+                    ui,
+                    26.0,
+                    if recent { p.accent } else { p.faint },
+                    if recent {
+                        "Voltar à ordem manual"
+                    } else {
+                        "Mostrar páginas editadas recentemente"
+                    },
+                    |painter, rect, color| icons::clock(painter, rect, color, 1.5),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+                if order.clicked() {
+                    actions.push(Action::ToggleSidebarOrder);
                 }
             });
         });
@@ -138,6 +155,7 @@ impl App {
                     0,
                     false,
                     false,
+                    !recent,
                     &mut rows,
                     &mut drag_started,
                     actions,
@@ -146,16 +164,25 @@ impl App {
             ui.add_space(8.0);
         }
 
-        widgets::section_label(ui, "Páginas", &p);
+        let section = if recent {
+            "Editadas recentemente"
+        } else {
+            "Páginas"
+        };
+        widgets::section_label(ui, section, &p);
 
         let avail = ui.available_height();
         let footer_space = 130.0;
         let list_height = (avail - footer_space).max(80.0);
-        let dragging = self.drag_page.is_some();
+        let dragging = !recent && self.drag_page.is_some();
         let scroll = ScrollArea::vertical()
             .auto_shrink([false, false])
             .max_height(list_height)
-            .id_salt("simion-sidebar-tree")
+            .id_salt(if recent {
+                "simion-sidebar-recent"
+            } else {
+                "simion-sidebar-tree"
+            })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 if dragging {
@@ -179,21 +206,42 @@ impl App {
                     );
                     return;
                 }
-                let mut budget = 500;
-                render_tree(
-                    ui,
-                    &children,
-                    &by_id,
-                    &collapsed,
-                    current,
-                    None,
-                    0,
-                    &p,
-                    &mut rows,
-                    &mut drag_started,
-                    actions,
-                    &mut budget,
-                );
+                if recent {
+                    rows.clear();
+                    let mut ordered: Vec<_> = pages.iter().collect();
+                    ordered.sort_by_key(|page| Reverse(page.updated_at));
+                    for meta in ordered {
+                        page_row(
+                            ui,
+                            meta,
+                            &p,
+                            current,
+                            0,
+                            false,
+                            false,
+                            false,
+                            &mut rows,
+                            &mut drag_started,
+                            actions,
+                        );
+                    }
+                } else {
+                    let mut budget = 500;
+                    render_tree(
+                        ui,
+                        &children,
+                        &by_id,
+                        &collapsed,
+                        current,
+                        None,
+                        0,
+                        &p,
+                        &mut rows,
+                        &mut drag_started,
+                        actions,
+                        &mut budget,
+                    );
+                }
                 if let Some(target) = scroll_target {
                     if let Some(row) = rows.iter().find(|row| row.id == target) {
                         ui.scroll_to_rect(row.rect, Some(Align::Center));
@@ -215,7 +263,7 @@ impl App {
         let released = ui.ctx().input(|i| i.pointer.any_released());
         let escaped = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
 
-        if let Some(id) = self.drag_page {
+        if let Some(id) = self.drag_page.filter(|_| !recent) {
             let hit = pointer.and_then(|pos| row_under_pointer(&rows, pos));
 
             if !released {
@@ -469,6 +517,7 @@ fn render_tree(
             depth,
             has_children,
             is_collapsed,
+            true,
             rows,
             drag_started,
             actions,
@@ -501,14 +550,19 @@ fn page_row(
     depth: usize,
     has_children: bool,
     is_collapsed: bool,
+    draggable: bool,
     rows: &mut Vec<PageRowHit>,
     drag_started: &mut Option<PageId>,
     actions: &mut Vec<Action>,
 ) {
     let active = current == Some(meta.id);
     let height = 28.0;
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+    let sense = if draggable {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
     let hovered = response.hovered();
 
     rows.push(PageRowHit {
@@ -544,7 +598,9 @@ fn page_row(
             icons::chevron_down(ui.painter(), chevron_rect, p.faint, 1.4);
         }
     }
-    x += 18.0;
+    if draggable {
+        x += 18.0;
+    }
 
     let icon_rect = Rect::from_center_size(
         pos2(rect.left() + x + 8.0, rect.center().y),
@@ -596,18 +652,20 @@ fn page_row(
         );
     }
 
-    let chevron = ui.interact(
-        chevron_rect,
-        ui.make_persistent_id(("page-chevron", meta.id)),
-        Sense::click(),
-    );
-    if chevron.hovered() {
-        ui.painter()
-            .rect_filled(chevron_rect.shrink(1.0), 4, p.hover);
-    }
-    if chevron.clicked() {
-        actions.push(Action::ToggleCollapsed(meta.id));
-        return;
+    if draggable {
+        let chevron = ui.interact(
+            chevron_rect,
+            ui.make_persistent_id(("page-chevron", meta.id)),
+            Sense::click(),
+        );
+        if chevron.hovered() {
+            ui.painter()
+                .rect_filled(chevron_rect.shrink(1.0), 4, p.hover);
+        }
+        if chevron.clicked() {
+            actions.push(Action::ToggleCollapsed(meta.id));
+            return;
+        }
     }
 
     if response.clicked() && !response.dragged() && !response.drag_stopped() {

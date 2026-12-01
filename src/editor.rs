@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Id, Key, Label, Layout,
@@ -16,8 +17,9 @@ use crate::icons;
 use crate::images;
 use crate::markdown::{self, InlineLayout};
 use crate::model::BlockKind;
+use crate::store::unix_now;
 use crate::syntax;
-use crate::text::plural;
+use crate::text::{format_edit_date, plural, show_absolute_edit_date};
 use crate::theme::{
     FONT_BODY, FONT_ITALIC, FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, FONT_SEMIBOLD_ITALIC, GUTTER,
     INDENT_WIDTH, MAX_CONTENT_WIDTH, Palette, family, mix_color,
@@ -870,6 +872,40 @@ impl App {
                 }
             });
         });
+        if page_id.is_some() {
+            let updated_at = self.page.meta.updated_at;
+            let age = unix_now().saturating_sub(updated_at).max(0);
+            let absolute = show_absolute_edit_date(age, self.absolute_edit_date);
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                let label = Label::new(
+                    RichText::new(format_edit_date(updated_at, age, absolute))
+                        .size(11.5)
+                        .color(p.muted),
+                )
+                .selectable(false);
+                if updated_at == 0 {
+                    ui.add(label);
+                } else {
+                    let response = ui
+                        .add(label.sense(Sense::click()))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(if absolute {
+                            "Mostrar tempo desde a edição"
+                        } else {
+                            "Mostrar data e hora da edição"
+                        });
+                    if response.clicked() {
+                        self.absolute_edit_date = Some(!absolute);
+                        ui.ctx().request_repaint();
+                    }
+                    if !absolute {
+                        ui.ctx()
+                            .request_repaint_after(Duration::from_secs((60 - age % 60) as u64));
+                    }
+                }
+            });
+        }
         ui.add_space(4.0);
     }
 

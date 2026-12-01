@@ -338,7 +338,7 @@ impl Store {
 
     pub fn list_pages(&self) -> Result<Vec<PageMeta>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, parent_id, title, icon, favorite, sort, updated_at
+            "SELECT id, parent_id, title, icon, favorite, sort, created_at, updated_at
              FROM pages ORDER BY sort ASC, title COLLATE NOCASE ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -349,7 +349,8 @@ impl Store {
                 icon: row.get(3)?,
                 favorite: row.get::<_, i64>(4)? != 0,
                 sort: row.get(5)?,
-                updated_at: row.get(6)?,
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
             })
         })?;
         let mut out = Vec::new();
@@ -362,7 +363,7 @@ impl Store {
     pub fn page_meta(&self, id: PageId) -> Result<Option<PageMeta>> {
         self.conn
             .query_row(
-                "SELECT id, parent_id, title, icon, favorite, sort, updated_at FROM pages WHERE id = ?1",
+                "SELECT id, parent_id, title, icon, favorite, sort, created_at, updated_at FROM pages WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok(PageMeta {
@@ -372,7 +373,8 @@ impl Store {
                         icon: row.get(3)?,
                         favorite: row.get::<_, i64>(4)? != 0,
                         sort: row.get(5)?,
-                        updated_at: row.get(6)?,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
                     })
                 },
             )
@@ -474,6 +476,7 @@ impl Store {
             icon: icon.to_owned(),
             favorite: false,
             sort,
+            created_at: now,
             updated_at: now,
         })
     }
@@ -1003,7 +1006,7 @@ mod tests {
         let (mut store, path) = temp_store();
         let now = unix_now();
         let meta = store.create_page(None, "Teste", "🧪", now).unwrap();
-        let page = Page {
+        let mut page = Page {
             meta: meta.clone(),
             blocks: vec![
                 Block::with_text(1, BlockKind::Heading1, "Olá"),
@@ -1017,8 +1020,18 @@ mod tests {
                 },
             ],
         };
+        page.meta.updated_at = now + 60;
         store.save_page(&page).unwrap();
         let loaded = store.load_page(meta.id).unwrap().unwrap();
+        assert_eq!(loaded.meta.created_at, now);
+        assert_eq!(loaded.meta.updated_at, now + 60);
+        let listed = store
+            .list_pages()
+            .unwrap()
+            .into_iter()
+            .find(|listed| listed.id == meta.id)
+            .unwrap();
+        assert_eq!(listed, loaded.meta);
         assert_eq!(loaded.blocks.len(), 3);
         assert_eq!(loaded.blocks[0].kind, BlockKind::Heading1);
         assert!(loaded.blocks[2].checked);
