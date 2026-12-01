@@ -11,6 +11,7 @@ mod model;
 mod overlays;
 mod search;
 mod sidebar;
+mod spell;
 mod store;
 mod syntax;
 mod text;
