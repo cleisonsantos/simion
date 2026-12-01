@@ -86,6 +86,14 @@ pub fn check(p: &Painter, rect: Rect, color: Color32, w: f32) {
     p.add(Shape::line(points, Stroke::new(w, color)));
 }
 
+pub fn clock(p: &Painter, rect: Rect, color: Color32, w: f32) {
+    let (c, s) = geometry(rect);
+    let stroke = Stroke::new(w, color);
+    p.circle_stroke(c, s * 0.40, stroke);
+    p.line_segment([c, c + vec2(0.0, -s * 0.23)], stroke);
+    p.line_segment([c, c + vec2(s * 0.18, 0.0)], stroke);
+}
+
 pub fn sun(p: &Painter, rect: Rect, color: Color32, w: f32) {
     let (c, s) = geometry(rect);
     let r = s * 0.16;

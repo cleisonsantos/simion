@@ -10,7 +10,7 @@ use crate::emoji_data::{self, EmojiCategory};
 use crate::markdown;
 use crate::model::{Block, BlockKind};
 use crate::syntax;
-use crate::text::plural;
+use crate::text::{format_edit_date, format_page_date, plural};
 use crate::theme::{
     FONT_BODY, FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, GUTTER, Mode, Palette, family,
 };
@@ -1156,6 +1156,15 @@ impl App {
                         build.push_str(" · build local");
                     }
                     ui.label(RichText::new(build).size(12.0).color(p.muted));
+                    if self.current.is_some() {
+                        let meta = &self.page.meta;
+                        for line in [
+                            format!("Criada em {}", format_page_date(meta.created_at)),
+                            format_edit_date(meta.updated_at, 0, true),
+                        ] {
+                            ui.label(RichText::new(line).size(12.0).color(p.muted));
+                        }
+                    }
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new("Onde ficam os dados")
