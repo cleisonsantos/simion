@@ -1008,6 +1008,7 @@ impl App {
         let zoom = self.zoom;
         let mut sidebar_visible = self.sidebar_visible;
         let mut format_bar_visible = self.format_bar_visible;
+        let mut spell_enabled = self.spell.enabled();
         let update = self.update.clone();
         let db_path = self.store.as_ref().map(|store| store.path().to_path_buf());
         let page_count = self.pages.len();
@@ -1097,6 +1098,14 @@ impl App {
                             actions.push(Action::ToggleFormatBar);
                         }
                     });
+
+                    settings_section(ui, "Ortografia", &p);
+                    if ui
+                        .checkbox(&mut spell_enabled, "Verificar ortografia")
+                        .changed()
+                    {
+                        actions.push(Action::SetSpellEnabled(spell_enabled));
+                    }
 
                     settings_section(ui, "Atualizações", &p);
                     let mut auto = update.auto_enabled && !update.env_disabled;
