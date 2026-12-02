@@ -15,6 +15,7 @@ use crate::images;
 use crate::markdown;
 use crate::model::{Block, BlockKind, IdGen, Page, PageId, PageMeta};
 use crate::search::SearchState;
+use crate::spell::EditorSpell;
 use crate::store::{Store, export_dir, unix_now};
 use crate::theme::{self, Mode, Palette, palette};
 use crate::updater::{self, ApplyOutcome, Release, UpdateMsg, UpdateState, UpdateStatus};
@@ -84,6 +85,8 @@ pub enum Action {
     SetTheme(Mode),
     SetZoom(f32),
     SetAutoUpdate(bool),
+    SetSpellEnabled(bool),
+    AddSpellWord(String),
     SaveNow,
     CopyText(String),
     /// Abre um caminho ou URL com o programa padrão do sistema.
@@ -127,6 +130,8 @@ pub struct App {
     pub zoom: f32,
     pub theme_applied: Option<(Mode, u32)>,
     pub palette: Palette,
+    pub(crate) spell: EditorSpell,
+    pub(crate) spell_menu: Option<crate::editor::SpellMenu>,
 
     pub pages: Vec<PageMeta>,
     pub page: Page,
@@ -362,6 +367,8 @@ impl App {
             zoom: 1.0,
             theme_applied: None,
             palette: palette(mode),
+            spell: EditorSpell::default(),
+            spell_menu: None,
             pages: Vec::new(),
             page: Page::placeholder(),
             current: None,
@@ -462,6 +469,10 @@ impl App {
             .unwrap_or(Mode::Light);
         self.format_bar_visible =
             store.setting("format_bar").ok().flatten().as_deref() == Some("1");
+        self.spell
+            .set_enabled(store.setting("spell_enabled").ok().flatten().as_deref() != Some("0"));
+        self.spell
+            .load_user_words(store.setting("spell_user_words").ok().flatten().as_deref());
         self.search.regex = store.setting("search_regex").ok().flatten().as_deref() == Some("1");
         self.search.match_case =
             store.setting("search_match_case").ok().flatten().as_deref() == Some("1");
@@ -1837,6 +1848,23 @@ impl App {
                 }
                 self.update.auto_enabled = on;
                 self.update.auto = on && !self.update.env_disabled;
+            }
+            Action::SetSpellEnabled(on) => {
+                self.spell.set_enabled(on);
+                if !on && let Some(menu) = self.spell_menu.take() {
+                    egui::Popup::close_id(ctx, menu.popup_id);
+                }
+                if let Some(store) = self.store.as_mut() {
+                    let _ = store.set_setting("spell_enabled", if on { "1" } else { "0" });
+                }
+                ctx.request_repaint();
+            }
+            Action::AddSpellWord(word) => {
+                self.spell.add_user_word(&word);
+                if let Some(store) = self.store.as_mut() {
+                    let _ = store.set_setting("spell_user_words", &self.spell.user_words_setting());
+                }
+                ctx.request_repaint();
             }
             Action::OpenSettings => self.open_settings(),
             Action::CloseSettings => self.settings_open = false,
@@ -3726,6 +3754,41 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn spell_settings_default_on_and_round_trip_through_sqlite() {
+        let ctx = Context::default();
+        let mut app = App::blank();
+        app.store = Some(Store::open(Path::new(":memory:")).unwrap());
+        app.boot();
+        assert!(app.spell.enabled());
+        assert_eq!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .setting("spell_enabled")
+                .unwrap(),
+            None
+        );
+
+        app.apply_action(Action::SetSpellEnabled(false), &ctx);
+        app.apply_action(Action::AddSpellWord("Calculetor".to_owned()), &ctx);
+        let mut reopened = App::blank();
+        reopened.store = app.store.take();
+        reopened.boot();
+        assert!(!reopened.spell.enabled());
+        assert_eq!(reopened.spell.user_words_setting(), "calculetor");
+        reopened.apply_action(Action::SetSpellEnabled(true), &ctx);
+        reopened.boot();
+        assert!(reopened.spell.enabled());
+        assert_eq!(
+            reopened
+                .spell
+                .ranges(1, BlockKind::Paragraph, "calculetor", 0.0, true)
+                .0,
+            &[],
+        );
     }
 
     #[test]

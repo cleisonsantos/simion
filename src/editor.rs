@@ -7,7 +7,7 @@ use std::time::Duration;
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Id, Key, Label, Layout,
     Margin, Modifiers, Rect, RichText, Sense, Shape, Stroke, TextEdit, Ui, Vec2, pos2,
-    text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat},
+    text::{ByteIndex, CCursor, CCursorRange, CharIndex, LayoutJob, LayoutSection, TextFormat},
     text_edit::{TextBuffer, TextEditState},
     vec2,
 };
@@ -17,6 +17,7 @@ use crate::icons;
 use crate::images;
 use crate::markdown::{self, InlineLayout};
 use crate::model::BlockKind;
+use crate::spell::Spell;
 use crate::store::unix_now;
 use crate::syntax;
 use crate::text::{format_edit_date, plural, show_absolute_edit_date};
@@ -1054,6 +1055,9 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.0;
         self.hover_block = None;
         self.block_rects.clear();
+        if self.spell.enabled() {
+            self.spell.set_page(self.current);
+        }
 
         // Any click in the editor drops the block selection.
         if self.block_selection.is_some()
@@ -1100,6 +1104,16 @@ impl App {
                 || forced;
 
             if !visible {
+                if self.spell.enabled() {
+                    let block = &self.page.blocks[index];
+                    let (_, wait) = self
+                        .spell
+                        .ranges(id, block.kind, &block.text, self.now, false);
+                    if let Some(wait) = wait {
+                        ui.ctx()
+                            .request_repaint_after(Duration::from_secs_f64(wait));
+                    }
+                }
                 ui.add_space(slot);
                 content_top += slot;
                 index += 1;
@@ -1145,6 +1159,14 @@ impl App {
                 );
                 let caret = outcome.cursor.map(|(a, b)| a.max(b));
                 self.after_text_change(index, caret, actions);
+            }
+            if let Some((range, replacement)) = outcome.spell_replacement {
+                self.block_selection = None;
+                self.text_span = None;
+                self.text_anchor = None;
+                self.text_dragging = false;
+                self.replace_block_text(id, range, &replacement);
+                ui.ctx().request_repaint();
             }
             let measured = outcome.rect.height().max(8.0);
             self.block_heights.insert(id, measured);
@@ -1282,6 +1304,7 @@ impl App {
         let mut rows = 1usize;
         let mut galley = None;
         let mut toggle_todo = false;
+        let mut spell_replacement = None;
 
         let base_family_owned = base_family.to_owned();
         let code_lang = lang.clone();
@@ -1509,7 +1532,6 @@ impl App {
             // controller uses its cached rect/galley before TextEdit handles events,
             // so a drag continues beyond this widget's bounds.
             let response = output.response.clone().interact(Sense::click_and_drag());
-            self.block_context_menu(ui, &response, id, actions);
             te_rect = output.response.rect;
             rows = output.galley.rows.len().max(1);
             // Anchor to this frame's widget geometry, including the text inset.
@@ -1517,6 +1539,46 @@ impl App {
             // a position below every wrapped row (and select the last row).
             let text_origin = te_rect.min + vec2(margin_left as f32, margin_top as f32);
             galley = Some((output.galley.clone(), text_origin));
+            let spell_menu = self
+                .spell
+                .enabled()
+                .then(|| {
+                    let (ranges, wait) =
+                        self.spell
+                            .ranges(id, kind, output.galley.text(), self.now, true);
+                    if let Some(wait) = wait {
+                        ui.ctx()
+                            .request_repaint_after(Duration::from_secs_f64(wait));
+                    }
+                    spell_menu(
+                        ui,
+                        &response,
+                        &output,
+                        ranges,
+                        zoom,
+                        p.danger,
+                        &mut self.spell_menu,
+                    )
+                })
+                .flatten();
+            if let Some(menu) = spell_menu {
+                self.slash = None;
+                match menu.show(&response, &p) {
+                    Some(SpellMenuAction::Replace(replacement)) => {
+                        spell_replacement = Some((menu.range, replacement));
+                    }
+                    Some(SpellMenuAction::Add) => {
+                        actions.push(Action::AddSpellWord(menu.word.clone()));
+                    }
+                    Some(SpellMenuAction::Ignore) => {
+                        self.spell.ignore_word(&menu.word);
+                        ui.ctx().request_repaint();
+                    }
+                    None => {}
+                }
+            } else {
+                self.block_context_menu(ui, &response, id, actions);
+            }
             if output.response.changed() {
                 changed = true;
             }
@@ -1715,6 +1777,7 @@ impl App {
             rect: row_rect,
             rows,
             galley,
+            spell_replacement,
         }
     }
 
@@ -1797,6 +1860,7 @@ impl App {
             rect: row_rect,
             rows: 1,
             galley: None,
+            spell_replacement: None,
         }
     }
 
@@ -1861,6 +1925,7 @@ impl App {
             rect: row_rect,
             rows: 1,
             galley: None,
+            spell_replacement: None,
         }
     }
 
@@ -3909,6 +3974,7 @@ pub struct BlockOutcome {
     pub rows: usize,
     /// The laid-out text and its screen position (none for dividers).
     pub galley: Option<(Arc<egui::Galley>, egui::Pos2)>,
+    spell_replacement: Option<((usize, usize), String)>,
 }
 
 fn hint_for(kind: BlockKind) -> &'static str {
@@ -4210,6 +4276,182 @@ fn inline_job(
     }
 
     job
+}
+
+pub(crate) struct SpellMenu {
+    pub(crate) popup_id: Id,
+    anchor: egui::Pos2,
+    range: (usize, usize),
+    word: String,
+    suggestions: Vec<String>,
+}
+
+enum SpellMenuAction {
+    Replace(String),
+    Add,
+    Ignore,
+}
+
+impl SpellMenu {
+    fn show(&self, response: &egui::Response, p: &Palette) -> Option<SpellMenuAction> {
+        egui::Popup::context_menu(response)
+            .anchor(self.anchor)
+            .frame(widgets::popup_frame(p))
+            .show(|ui| {
+                ui.set_width(240.0);
+                for suggestion in &self.suggestions {
+                    if widgets::menu_row(ui, suggestion, None, false, false, p).clicked() {
+                        ui.close();
+                        return Some(SpellMenuAction::Replace(suggestion.clone()));
+                    }
+                }
+                if !self.suggestions.is_empty() {
+                    ui.separator();
+                }
+                for (label, action) in [
+                    ("Adicionar ao dicionário", SpellMenuAction::Add),
+                    ("Ignorar", SpellMenuAction::Ignore),
+                ] {
+                    if widgets::menu_row(ui, label, None, false, false, p).clicked() {
+                        ui.close();
+                        return Some(action);
+                    }
+                }
+                None
+            })
+            .and_then(|result| result.inner)
+    }
+}
+
+// The two cursor affinities keep a word ending at a wrap boundary on its
+// last occupied row and a word starting there on the next row.
+fn spell_segments(
+    galley: &egui::Galley,
+    (start, end): (usize, usize),
+) -> impl Iterator<Item = (Rect, f32)> + '_ {
+    let start = galley.layout_from_cursor(CCursor {
+        prefer_next_row: true,
+        ..CCursor::new(start)
+    });
+    let end = galley.layout_from_cursor(CCursor::new(end));
+    (start.row..=end.row).filter_map(move |index| {
+        let row = galley.rows.get(index)?;
+        let left = if index == start.row {
+            start.column
+        } else {
+            CharIndex::ZERO
+        };
+        let right = if index == end.row {
+            end.column
+        } else {
+            row.char_count_excluding_newline()
+        };
+        let glyph = row.glyphs.get(left.0)?;
+        let rect = Rect::from_min_max(
+            pos2(row.pos.x + row.x_offset(left), row.min_y()),
+            pos2(row.pos.x + row.x_offset(right), row.max_y()),
+        );
+        (rect.width() > 0.0).then_some((rect, row.pos.y + glyph.pos.y))
+    })
+}
+
+fn spell_menu<'a>(
+    ui: &Ui,
+    response: &egui::Response,
+    output: &egui::text_edit::TextEditOutput,
+    ranges: &[(usize, usize)],
+    zoom: f32,
+    color: Color32,
+    open_menu: &'a mut Option<SpellMenu>,
+) -> Option<&'a SpellMenu> {
+    let galley = &output.galley;
+    let origin = (output.galley_pos - vec2(galley.rect.left(), 0.0)).to_vec2();
+    let secondary_clicked = response.secondary_clicked();
+    let (anchor, pointer) = if secondary_clicked {
+        let to_global = ui
+            .ctx()
+            .layer_transform_to_global(response.layer_id)
+            .unwrap_or_default();
+        // egui's interaction position also tracks motion after the release in this frame.
+        let anchor = if response.long_touched() {
+            response.interact_pointer_pos().map(|pos| to_global * pos)
+        } else {
+            ui.input(|input| {
+                input.events.iter().rev().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: false,
+                        ..
+                    } => Some(*pos),
+                    _ => None,
+                })
+            })
+        };
+        let pointer = anchor
+            .map(|pos| to_global.inverse() * pos)
+            .filter(|&pos| ui.clip_rect().contains(pos));
+        (anchor, pointer)
+    } else {
+        (None, None)
+    };
+    let mut hit = None;
+    if !ranges.is_empty() && ui.is_rect_visible(response.rect) {
+        let painter = ui.painter().with_clip_rect(response.rect);
+        for &range in ranges {
+            for (rect, baseline) in spell_segments(galley, range) {
+                let rect = rect.translate(origin);
+                if pointer.is_some_and(|pos| rect.contains(pos)) {
+                    hit = Some(range);
+                }
+                if painter.clip_rect().intersects(rect) {
+                    let center = baseline + origin.y + 2.5 * zoom;
+                    let step = 2.0 * zoom;
+                    let steps = (rect.width() / step).ceil() as usize;
+                    let points = (0..=steps)
+                        .map(|i| {
+                            let x = (rect.left() + i as f32 * step).min(rect.right());
+                            let amplitude = if i % 2 == 0 { -0.8 } else { 0.8 };
+                            pos2(x, center + amplitude * zoom)
+                        })
+                        .collect();
+                    painter.add(Shape::line(points, Stroke::new(zoom, color)));
+                }
+            }
+        }
+    }
+    let popup_id = egui::Popup::default_response_id(response);
+    let text = galley.text();
+    let word_at = |(start, end)| {
+        &text[markdown::char_to_byte(text, start)..markdown::char_to_byte(text, end)]
+    };
+
+    if secondary_clicked {
+        *open_menu = hit.zip(anchor).map(|(range, anchor)| {
+            let word = word_at(range).to_owned();
+            let suggestions = Spell::new().suggest(&word, 5);
+            SpellMenu {
+                popup_id,
+                anchor,
+                range,
+                word,
+                suggestions,
+            }
+        });
+        return open_menu.as_ref();
+    }
+    let menu = open_menu
+        .as_ref()
+        .filter(|menu| menu.popup_id == popup_id)?;
+    if !egui::Popup::is_id_open(ui.ctx(), popup_id) {
+        *open_menu = None;
+    } else if ranges.binary_search(&menu.range).is_ok() && word_at(menu.range) == menu.word {
+        return open_menu.as_ref();
+    } else {
+        egui::Popup::close_id(ui.ctx(), popup_id);
+        *open_menu = None;
+    }
+    None
 }
 
 fn open_url(url: &str) {
@@ -5100,6 +5342,138 @@ mod tests {
         assert!(!egui::Popup::is_id_open(&h.ctx, format_menu_id()));
         assert!(bar_state(&h).rect.is_none());
         assert_eq!(h.app.page.blocks[0].kind, BlockKind::Paragraph);
+    }
+
+    #[test]
+    fn spell_context_menu_prioritizes_word_and_replacement_is_undoable() {
+        let original = "Olá **parabens** final";
+        let mut h = Harness::new("", &[(BlockKind::Paragraph, original)]);
+        let (galley, origin) = h.app.block_galleys[&h.id(0)].clone();
+        let word = spell_segments(&galley, (6, 14)).next().unwrap().0;
+        let typo_pos = origin + vec2(word.right() - 0.5, word.center().y);
+        let whitespace = origin + vec2(galley.rect.right() + 24.0, word.center().y);
+        for (pos, moved_to) in [
+            (whitespace, typo_pos),
+            (typo_pos, typo_pos + vec2(2.0, 0.0)),
+        ] {
+            h.frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            h.frame(vec![
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(moved_to),
+            ]);
+            assert!(egui::Popup::is_any_open(&h.ctx));
+            if pos == whitespace {
+                assert!(h.app.spell_menu.is_none());
+                assert_eq!(h.app.block_selection, Some((h.id(0), h.id(0))));
+                egui::Popup::close_all(&h.ctx);
+                h.app.block_selection = None;
+                h.idle();
+            }
+        }
+
+        assert!(h.app.block_selection.is_none());
+        h.idle();
+        let menu = h.app.spell_menu.as_ref().unwrap();
+        assert_eq!(menu.word, "parabens");
+        assert_eq!(menu.anchor, typo_pos);
+        assert_eq!(
+            menu.suggestions.first().map(String::as_str),
+            Some("parabéns")
+        );
+        assert!(menu.suggestions.len() <= 5);
+        let rect = egui::AreaState::load(&h.ctx, menu.popup_id).unwrap().rect();
+        h.click(rect.left_top() + vec2(24.0, 21.0));
+        assert_eq!(h.texts(), vec!["Olá **parabéns** final"]);
+        h.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(h.texts(), vec![original]);
+    }
+
+    #[test]
+    fn spell_segments_cover_each_wrapped_row_only_to_the_word_boundary() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            let word = "calculetor".repeat(6);
+            let galley =
+                ui.painter()
+                    .layout(word, FontId::proportional(18.0), Color32::WHITE, 80.0);
+            assert!(galley.rows.len() > 2);
+            let first_row_end = galley.rows[0].glyphs.len();
+            let first: Vec<_> = spell_segments(&galley, (0, first_row_end)).collect();
+            assert_eq!(first.len(), 1);
+            let rest: Vec<_> = spell_segments(&galley, (first_row_end, 60)).collect();
+            assert_eq!(rest.len(), galley.rows.len() - 1);
+            for ((rect, baseline), row) in first.iter().chain(&rest).zip(&galley.rows) {
+                assert_eq!(*rect, row.rect());
+                assert!((rect.top()..rect.bottom()).contains(baseline));
+                assert!(!rect.contains(pos2(rect.right() + 0.5, rect.center().y)));
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn spell_cache_tracks_paste_undo_and_redo_through_the_editor() {
+        let kind = BlockKind::Paragraph;
+        let mut h = Harness::new("", &[(kind, "Olá")]);
+        let id = h.id(0);
+        h.caret_in(0, 3);
+        h.app.now = 1.0;
+        h.event(Event::Paste(" parabens".to_owned()));
+        assert_eq!(h.texts(), vec!["Olá parabens"]);
+        assert!(
+            h.app
+                .spell
+                .ranges(id, kind, "Olá parabens", 1.1, true)
+                .1
+                .is_some()
+        );
+        h.app.now = 1.5;
+        h.idle();
+        assert_eq!(
+            h.app.spell.ranges(id, kind, "Olá parabens", 1.5, true).0,
+            &[(4, 12)]
+        );
+
+        h.app.now = 2.0;
+        h.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(h.texts(), vec!["Olá"]);
+        assert!(h.app.spell.ranges(id, kind, "Olá", 2.1, true).1.is_some());
+        h.app.now = 2.5;
+        h.idle();
+        assert_eq!(
+            h.app.spell.ranges(id, kind, "Olá", 2.5, true),
+            (&[][..], None)
+        );
+
+        h.app.now = 3.0;
+        h.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(h.texts(), vec!["Olá parabens"]);
+        assert!(
+            h.app
+                .spell
+                .ranges(id, kind, "Olá parabens", 3.1, true)
+                .1
+                .is_some()
+        );
+        h.app.now = 3.5;
+        h.idle();
+        assert_eq!(
+            h.app.spell.ranges(id, kind, "Olá parabens", 3.5, true).0,
+            &[(4, 12)]
+        );
     }
 
     #[test]

@@ -1,13 +1,13 @@
 //! Verificação ortográfica offline com o VERO 3.2 (LGPLv3 e Mozilla Public
 //! License, conforme o cabeçalho do .aff). Veja assets/spell/README.md.
 
-#![allow(dead_code)] // Conectado na Parte 2 (#110).
-
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
-// Mantém os dados no binário enquanto o editor ainda não usa o módulo.
-#[used]
+use crate::markdown;
+use crate::model::{BlockKind, PageId};
+
 static EMBEDDED: [&str; 2] = [
     include_str!("../assets/spell/pt_BR.aff"),
     include_str!("../assets/spell/pt_BR.dic"),
@@ -34,6 +34,180 @@ impl Spell {
     pub(crate) fn suggest(&self, word: &str, limit: usize) -> Vec<String> {
         self.dictionary.suggest(word, limit)
     }
+}
+
+const DEBOUNCE: f64 = 0.4;
+
+pub(crate) struct EditorSpell {
+    enabled: bool,
+    page: Option<PageId>,
+    cache: HashMap<u64, CachedBlock>,
+    user_words: HashSet<String>,
+    ignored_words: HashSet<String>,
+}
+
+struct CachedBlock {
+    hash: u64,
+    changed_at: Option<f64>,
+    ranges: Option<Vec<(usize, usize)>>,
+}
+
+impl Default for EditorSpell {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            page: None,
+            cache: HashMap::new(),
+            user_words: HashSet::new(),
+            ignored_words: HashSet::new(),
+        }
+    }
+}
+
+impl EditorSpell {
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.cache.clear();
+        }
+    }
+
+    pub(crate) fn set_page(&mut self, page: Option<PageId>) {
+        if self.page != page {
+            self.page = page;
+            self.cache.clear();
+        }
+    }
+
+    pub(crate) fn load_user_words(&mut self, value: Option<&str>) {
+        self.user_words = value
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        self.invalidate_words();
+    }
+
+    pub(crate) fn add_user_word(&mut self, word: &str) {
+        if self.user_words.insert(word.to_lowercase()) {
+            self.invalidate_words();
+        }
+    }
+
+    pub(crate) fn user_words_setting(&self) -> String {
+        let mut words: Vec<_> = self.user_words.iter().map(String::as_str).collect();
+        words.sort_unstable();
+        words.join(",")
+    }
+
+    pub(crate) fn ignore_word(&mut self, word: &str) {
+        if self.ignored_words.insert(word.to_lowercase()) {
+            self.invalidate_words();
+        }
+    }
+
+    fn invalidate_words(&mut self) {
+        for entry in self.cache.values_mut() {
+            entry.ranges = None;
+        }
+    }
+
+    pub(crate) fn ranges(
+        &mut self,
+        id: u64,
+        kind: BlockKind,
+        text: &str,
+        now: f64,
+        visible: bool,
+    ) -> (&[(usize, usize)], Option<f64>) {
+        if !self.enabled {
+            return (&[], None);
+        }
+        if kind == BlockKind::Code || !kind.accepts_text() {
+            self.cache.remove(&id);
+            return (&[], None);
+        }
+        if !visible && !self.cache.contains_key(&id) {
+            return (&[], None);
+        }
+
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        let hash = hasher.finish();
+        let entry = self.cache.entry(id).or_insert(CachedBlock {
+            hash,
+            changed_at: None,
+            ranges: None,
+        });
+        if entry.hash != hash {
+            entry.hash = hash;
+            entry.changed_at = Some(now);
+            entry.ranges = None;
+        }
+        if let Some(changed_at) = entry.changed_at {
+            let remaining = changed_at + DEBOUNCE - now;
+            if remaining > 0.0 {
+                return (&[], Some(remaining));
+            }
+            entry.changed_at = None;
+        }
+        let ranges = entry
+            .ranges
+            .get_or_insert_with(|| misspelled_ranges(text, &self.user_words, &self.ignored_words));
+        (ranges, None)
+    }
+}
+
+fn misspelled_ranges(
+    text: &str,
+    user_words: &HashSet<String>,
+    ignored_words: &HashSet<String>,
+) -> Vec<(usize, usize)> {
+    let ranges = word_ranges(text);
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let layout = markdown::parse_inline(text);
+    let mut excluded = layout
+        .pieces
+        .iter()
+        .filter(|piece| piece.style.link || piece.marker)
+        .peekable();
+    let offsets: Vec<_> = text
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .chain([text.len()])
+        .collect();
+    let mut spell = None;
+    ranges
+        .into_iter()
+        .filter(|&(start, end)| {
+            let (byte_start, byte_end) = (offsets[start], offsets[end]);
+            while excluded
+                .peek()
+                .is_some_and(|piece| piece.range.end <= byte_start)
+            {
+                excluded.next();
+            }
+            let word = &text[byte_start..byte_end];
+            end - start > 2
+                && !excluded
+                    .peek()
+                    .is_some_and(|piece| piece.range.start < byte_end)
+                && !word.chars().any(char::is_numeric)
+                && ((user_words.is_empty() && ignored_words.is_empty()) || {
+                    let lower = word.to_lowercase();
+                    !user_words.contains(&lower) && !ignored_words.contains(&lower)
+                })
+                && !spell.get_or_insert_with(Spell::new).check(word)
+        })
+        .collect()
 }
 
 /// Retorna intervalos `[início, fim)` em índices de caracteres Unicode
@@ -707,6 +881,95 @@ mod tests {
             .into_iter()
             .map(|(start, end)| chars[start..end].iter().collect())
             .collect()
+    }
+
+    #[test]
+    fn editor_ranges_skip_links_markers_numbers_short_words_and_code() {
+        let mut editor = EditorSpell::default();
+        let text =
+            "Olá **calculetor** [**homesistem**](https://calculetor.example) 123 abc2 qz abc٣";
+        let (ranges, wait) = editor.ranges(1, BlockKind::Paragraph, text, 0.0, true);
+        assert_eq!(ranges, &[(6, 16)]);
+        assert_eq!(wait, None);
+        assert_eq!(
+            editor.ranges(1, BlockKind::Code, text, 0.0, true),
+            (&[][..], None)
+        );
+        assert!(!editor.cache.contains_key(&1));
+    }
+
+    #[test]
+    fn editor_cache_reuses_ranges_and_debounces_each_block_independently() {
+        let mut editor = EditorSpell::default();
+        let kind = BlockKind::Paragraph;
+        let first = editor.ranges(1, kind, "parabens", 0.0, true).0;
+        assert_eq!(first, &[(0, 8)]);
+        let first = first.as_ptr();
+        assert_eq!(
+            editor.ranges(1, kind, "parabens", 0.1, true).0.as_ptr(),
+            first
+        );
+        assert_eq!(
+            editor.ranges(2, kind, "parabéns", 0.1, true),
+            (&[][..], None)
+        );
+        assert!(editor.ranges(1, kind, "parabéns", 1.0, true).1.is_some());
+        assert!(
+            editor
+                .ranges(1, kind, "Olá parabens", 1.3, false)
+                .1
+                .is_some()
+        );
+        assert_eq!(editor.cache[&1].changed_at, Some(1.3));
+        assert_eq!(
+            editor.ranges(2, kind, "parabéns", 1.5, true),
+            (&[][..], None)
+        );
+        assert!(
+            editor
+                .ranges(1, kind, "Olá parabens", 1.69, true)
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            editor.ranges(1, kind, "Olá parabens", 1.71, false),
+            (&[(4, 12)][..], None)
+        );
+        assert!(editor.ranges(1, kind, "parabens", 2.0, true).0.is_empty());
+        assert_eq!(
+            editor.ranges(1, kind, "parabens", 2.41, true),
+            (&[(0, 8)][..], None)
+        );
+        editor.set_page(Some(1));
+        assert!(editor.cache.is_empty());
+    }
+
+    #[test]
+    fn editor_user_words_round_trip_and_ignored_words_stay_in_session() {
+        let kind = BlockKind::Paragraph;
+        let mut editor = EditorSpell::default();
+        editor.load_user_words(Some(" calculetor,,PARABENS, parAbens "));
+        assert_eq!(editor.user_words_setting(), "calculetor,parabens");
+        let text = "CALCULETOR parabens homesistem";
+        assert_eq!(editor.ranges(1, kind, text, 0.0, true).0, &[(20, 30)]);
+        editor.ignore_word("HOMESISTEM");
+        assert!(editor.ranges(1, kind, text, 0.0, true).0.is_empty());
+        editor.set_page(Some(4));
+        editor.set_enabled(false);
+        assert_eq!(editor.ranges(1, kind, text, 0.0, true), (&[][..], None));
+        assert!(editor.cache.is_empty());
+        editor.set_enabled(true);
+        assert!(editor.ranges(1, kind, text, 0.0, true).0.is_empty());
+
+        let mut next_session = EditorSpell::default();
+        next_session.load_user_words(Some(&editor.user_words_setting()));
+        assert_eq!(next_session.ranges(1, kind, text, 0.0, true).0, &[(20, 30)]);
+        next_session.add_user_word("homesistem");
+        assert!(next_session.ranges(1, kind, text, 0.0, true).0.is_empty());
+        assert_eq!(
+            next_session.user_words_setting(),
+            "calculetor,homesistem,parabens"
+        );
     }
 
     #[test]
