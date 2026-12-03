@@ -642,6 +642,11 @@ impl App {
         if reset_scroll {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
+        if let Some(offset) = self.page_scroll_restore.take()
+            && offset.is_finite()
+        {
+            scroll = scroll.vertical_scroll_offset(offset.max(0.0));
+        }
 
         let paging = if !self.search.open && self.slash.is_none() && self.code_lang_menu.is_none() {
             if self.consume_pub(ui.ctx(), Key::PageDown, Modifiers::NONE) {
@@ -669,6 +674,10 @@ impl App {
         let output = scroll.show_viewport(ui, |ui, viewport| {
             self.editor_content(ui, viewport, actions);
         });
+        let scroll_offset = output.state.clamped_offset().y;
+        if scroll_offset.is_finite() {
+            self.editor_scroll_offset = scroll_offset.max(0.0);
+        }
         ui.ctx()
             .data_mut(|data| data.insert_temp(editor_viewport_id(), output.inner_rect));
         ui.ctx().data_mut(|data| {
@@ -7904,5 +7913,80 @@ mod tests {
         search.key(Key::B, Modifiers::COMMAND);
         search.key(Key::B, Modifiers::CTRL | Modifiers::ALT);
         assert_eq!(search.texts(), ["alpha one"]);
+    }
+
+    #[test]
+    fn editor_tracks_and_restores_page_scroll_offset() {
+        let texts: Vec<String> = (0..60).map(|i| format!("paragrafo {i:02}")).collect();
+        let blocks: Vec<_> = texts
+            .iter()
+            .map(|t| (BlockKind::Paragraph, t.as_str()))
+            .collect();
+        let mut h = Harness::new("nota longa", &blocks);
+        h.app.current = Some(42);
+        h.idle();
+        assert_eq!(h.app.editor_scroll_offset, 0.0);
+
+        for _ in 0..2 {
+            h.key(Key::PageDown, Modifiers::NONE);
+            h.idle();
+        }
+        let saved = h.app.editor_scroll_offset;
+        assert!(saved > 200.0, "expected scrolled offset, got {saved}");
+
+        // Simulate reopening on a brand-new egui context with the saved offset.
+        let mut h2 = Harness::new("nota longa", &blocks);
+        h2.app.current = Some(42);
+        h2.app.reset_scroll = true;
+        h2.app.page_scroll_restore = Some(saved);
+        h2.idle();
+        assert_eq!(h2.app.page_scroll_restore, None);
+        assert!(
+            (h2.app.editor_scroll_offset - saved).abs() < 2.0,
+            "first frame restored to {}, expected ~{saved}",
+            h2.app.editor_scroll_offset
+        );
+        // Must stick on subsequent frames without re-applying.
+        h2.idle();
+        assert!(
+            (h2.app.editor_scroll_offset - saved).abs() < 2.0,
+            "second frame drifted to {}, expected ~{saved}",
+            h2.app.editor_scroll_offset
+        );
+        // Normal scrolling continues to work after restore.
+        h2.key(Key::PageDown, Modifiers::NONE);
+        h2.idle();
+        assert!(
+            h2.app.editor_scroll_offset > saved + 50.0,
+            "PageDown after restore failed: {} <= {}",
+            h2.app.editor_scroll_offset,
+            saved
+        );
+    }
+
+    #[test]
+    fn scroll_to_takes_precedence_over_page_scroll_restore() {
+        let texts: Vec<String> = (0..60).map(|i| format!("paragrafo {i:02}")).collect();
+        let blocks: Vec<_> = texts
+            .iter()
+            .map(|t| (BlockKind::Paragraph, t.as_str()))
+            .collect();
+        let mut h = Harness::new("nota longa", &blocks);
+        h.app.current = Some(7);
+        let first = h.id(0);
+        h.app.reset_scroll = true;
+        h.app.page_scroll_restore = Some(600.0);
+        h.app.focus = Focus::Block(first);
+        h.app.scroll_to = Some(first);
+        h.idle();
+        h.idle();
+        assert_eq!(h.app.page_scroll_restore, None);
+        assert_eq!(h.app.scroll_to, None);
+        let viewport: Rect = h.ctx.data(|d| d.get_temp(editor_viewport_id())).unwrap();
+        let rect = h.app.block_rects[&first];
+        assert!(
+            viewport.contains_rect(rect),
+            "scroll_to target {rect:?} must be visible in {viewport:?}"
+        );
     }
 }
