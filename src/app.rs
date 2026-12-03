@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align, Button, CentralPanel, Context, Frame, Key, Layout, Margin, Modifiers, Panel, Pos2,
@@ -1148,8 +1148,14 @@ impl App {
         };
         let previous_updated_at = self.page.meta.updated_at;
         self.page.meta.updated_at = unix_now();
-        match store.save_page(&self.page) {
-            Ok(()) => {
+        let revision_md = markdown::to_markdown(&self.page.blocks);
+        let created_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        match store.save_page_with_revision(&self.page, Some(&revision_md), created_at_ms) {
+            Ok(_) => {
                 self.dirty = false;
                 self.last_save = self.now;
                 self.saved_flash = self.now;
@@ -4943,6 +4949,60 @@ mod tests {
             );
             assert!(!app.dirty);
         }
+
+        drop(app);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn save_now_records_revision_only_when_dirty_and_changed() {
+        let (mut app, db_path, a, _b, _c) = seeded_root_app("save-now-revisions");
+        app.current = None;
+        app.load_page_from_db(a);
+
+        // Sem alteracao (dirty=false), save_now nao cria revisao.
+        assert!(!app.dirty);
+        app.save_now();
+        assert!(app.store.as_ref().unwrap().revisions(a).unwrap().is_empty());
+
+        // Com dirty=true, save_now salva pagina e cria 1 revisao com Markdown dos blocos.
+        app.page.meta.title = "Nota com histórico".to_owned();
+        app.page.blocks = vec![
+            Block::with_text(1, BlockKind::Heading1, "Título"),
+            Block::with_text(2, BlockKind::Paragraph, "Olá **mundo**"),
+            Block::with_text(3, BlockKind::Image, "42"),
+        ];
+        app.dirty = true;
+        let expected_v1 = markdown::to_markdown(&app.page.blocks);
+        app.save_now();
+
+        assert!(!app.dirty);
+        assert_eq!(app.page.meta.title, "Nota com histórico");
+        assert_eq!(app.page.blocks[1].text, "Olá **mundo**");
+        let revs = app.store.as_ref().unwrap().revisions(a).unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].content, expected_v1);
+        assert_eq!(revs[0].size, expected_v1.len() as i64);
+        assert!(revs[0].content.contains("![imagem](simion-asset:42)"));
+
+        // Salvar novamente com o mesmo conteudo de blocos nao duplica revisao.
+        app.dirty = true;
+        app.save_now();
+        let revs_after_same = app.store.as_ref().unwrap().revisions(a).unwrap();
+        assert_eq!(revs_after_same.len(), 1);
+
+        // Alterar o conteudo dos blocos e salvar cria segunda revisao com created_at maior.
+        app.page.blocks[1].text = "Olá **mundo** editado".to_owned();
+        app.dirty = true;
+        let expected_v2 = markdown::to_markdown(&app.page.blocks);
+        app.save_now();
+
+        let revs_after_edit = app.store.as_ref().unwrap().revisions(a).unwrap();
+        assert_eq!(revs_after_edit.len(), 2);
+        assert_eq!(revs_after_edit[0].content, expected_v1);
+        assert_eq!(revs_after_edit[1].content, expected_v2);
+        assert_eq!(revs_after_edit[1].size, expected_v2.len() as i64);
+        assert!(revs_after_edit[1].created_at > revs_after_edit[0].created_at);
 
         drop(app);
         let _ = std::fs::remove_file(db_path);

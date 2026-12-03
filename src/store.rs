@@ -51,6 +51,14 @@ CREATE TABLE IF NOT EXISTS settings (
     key     TEXT PRIMARY KEY,
     value   TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS revisions (
+    page_id     INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    created_at  INTEGER NOT NULL,
+    blocks_json TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    PRIMARY KEY (page_id, created_at)
+);
 "#;
 
 pub struct Store {
@@ -67,6 +75,7 @@ pub struct SearchOptions {
 }
 
 const MAX_MATCHES_PER_BLOCK: usize = 200;
+const MAX_REVISIONS_PER_PAGE: i64 = 100;
 
 struct SearchPattern {
     regex: regex::Regex,
@@ -175,6 +184,14 @@ pub struct Asset {
     pub bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revision {
+    pub created_at: i64,
+    pub size: i64,
+    pub content: String,
 }
 
 const WELCOME_MD: &str = r#"Um caderno de blocos **local**, rápido e privado. Sem conta, sem nuvem e sem assinatura.
@@ -414,7 +431,34 @@ impl Store {
         Ok(Some(Page { meta, blocks }))
     }
 
-    pub fn save_page(&mut self, page: &Page) -> Result<()> {
+    #[allow(dead_code)]
+    pub fn revisions(&self, page_id: PageId) -> Result<Vec<Revision>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT created_at, size, blocks_json
+             FROM revisions
+             WHERE page_id = ?1
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![page_id], |row| {
+            Ok(Revision {
+                created_at: row.get(0)?,
+                size: row.get(1)?,
+                content: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_page_with_revision(
+        &mut self,
+        page: &Page,
+        revision_md: Option<&str>,
+        created_at_ms: i64,
+    ) -> Result<bool> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE pages SET title = ?2, icon = ?3, updated_at = ?4 WHERE id = ?1",
@@ -447,7 +491,61 @@ impl Store {
                 ])?;
             }
         }
+
+        let mut inserted = false;
+        if let Some(content) = revision_md {
+            let latest: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT created_at, blocks_json
+                     FROM revisions
+                     WHERE page_id = ?1
+                     ORDER BY created_at DESC
+                     LIMIT 1",
+                    params![page.meta.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+
+            let unchanged = latest
+                .as_ref()
+                .is_some_and(|(_, latest_content)| latest_content == content);
+            if !unchanged {
+                let created_at = match latest {
+                    Some((last_created_at, _)) if created_at_ms <= last_created_at => {
+                        last_created_at
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow::anyhow!("estouro de timestamp de revisão"))?
+                    }
+                    _ => created_at_ms,
+                };
+                let size = i64::try_from(content.len()).context("tamanho da revisão excede i64")?;
+                tx.execute(
+                    "INSERT INTO revisions (page_id, created_at, blocks_json, size)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![page.meta.id, created_at, content, size],
+                )?;
+                tx.execute(
+                    "DELETE FROM revisions
+                     WHERE page_id = ?1
+                       AND created_at NOT IN (
+                           SELECT created_at
+                           FROM revisions
+                           WHERE page_id = ?1
+                           ORDER BY created_at DESC
+                           LIMIT ?2
+                       )",
+                    params![page.meta.id, MAX_REVISIONS_PER_PAGE],
+                )?;
+                inserted = true;
+            }
+        }
+
         tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn save_page(&mut self, page: &Page) -> Result<()> {
+        self.save_page_with_revision(page, None, 0)?;
         Ok(())
     }
 
@@ -1754,5 +1852,200 @@ mod tests {
         drop(blank);
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(blank_path);
+    }
+
+    #[test]
+    fn save_page_with_revision_creates_deduplicates_and_orders_revisions() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let meta = store.create_page(None, "Notas", "", now).unwrap();
+        let mut page = Page {
+            meta: meta.clone(),
+            blocks: vec![Block::with_text(1, BlockKind::Paragraph, "Olá revisão")],
+        };
+
+        // 1) Primeiro save cria 1 linha com conteudo e tamanho em bytes corretos.
+        let v1 = "Olá revisão\n";
+        assert!(
+            store
+                .save_page_with_revision(&page, Some(v1), 1_000)
+                .unwrap()
+        );
+        let revs = store.revisions(meta.id).unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].created_at, 1_000);
+        assert_eq!(revs[0].content, v1);
+        assert_eq!(revs[0].size, v1.len() as i64);
+
+        // 2) Salvar o mesmo conteudo nao cria duplicata e devolve false.
+        assert!(
+            !store
+                .save_page_with_revision(&page, Some(v1), 2_000)
+                .unwrap()
+        );
+        assert_eq!(store.revisions(meta.id).unwrap().len(), 1);
+
+        // 3) Alterar conteudo cria nova revisao com created_at maior, mesmo se o relogio nao avancar.
+        page.blocks[0].text = "Segunda versão".into();
+        let v2 = "Segunda versão\n";
+        assert!(
+            store
+                .save_page_with_revision(&page, Some(v2), 1_000)
+                .unwrap()
+        );
+        let revs = store.revisions(meta.id).unwrap();
+        assert_eq!(revs.len(), 2);
+        assert_eq!(revs[0].created_at, 1_000);
+        assert_eq!(revs[1].created_at, 1_001);
+        assert!(revs[1].created_at > revs[0].created_at);
+        assert_eq!(revs[1].content, v2);
+        assert_eq!(revs[1].size, v2.len() as i64);
+
+        // Terceira versao com timestamp explicitamente maior preserva o timestamp informado.
+        let v3 = "Terceira versão\n";
+        assert!(
+            store
+                .save_page_with_revision(&page, Some(v3), 5_000)
+                .unwrap()
+        );
+        let revs = store.revisions(meta.id).unwrap();
+        assert_eq!(revs.len(), 3);
+        assert_eq!(revs[2].created_at, 5_000);
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn save_page_without_revision_creates_no_revision_row() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let meta = store.create_page(None, "Sem revisão", "", now).unwrap();
+        let page = Page {
+            meta: meta.clone(),
+            blocks: vec![Block::with_text(1, BlockKind::Paragraph, "Conteúdo")],
+        };
+
+        store.save_page(&page).unwrap();
+        assert!(store.revisions(meta.id).unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn revisions_prune_to_latest_100_per_page() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let target = store.create_page(None, "Alvo", "", now).unwrap();
+        let other = store.create_page(None, "Outra", "", now).unwrap();
+
+        let other_page = Page {
+            meta: other.clone(),
+            blocks: vec![Block::with_text(1, BlockKind::Paragraph, "intacta")],
+        };
+        assert!(
+            store
+                .save_page_with_revision(&other_page, Some("intacta\n"), 500)
+                .unwrap()
+        );
+
+        let mut page = Page {
+            meta: target.clone(),
+            blocks: vec![Block::with_text(1, BlockKind::Paragraph, "v0")],
+        };
+        for i in 1..=105 {
+            let md = format!("versao-{i}\n");
+            page.blocks[0].text = format!("versao-{i}");
+            assert!(
+                store
+                    .save_page_with_revision(&page, Some(&md), 10_000 + i)
+                    .unwrap()
+            );
+        }
+
+        let revs = store.revisions(target.id).unwrap();
+        assert_eq!(revs.len(), 100);
+        assert_eq!(revs.first().unwrap().created_at, 10_006);
+        assert_eq!(revs.first().unwrap().content, "versao-6\n");
+        assert_eq!(revs.last().unwrap().created_at, 10_105);
+        assert_eq!(revs.last().unwrap().content, "versao-105\n");
+
+        // Revisoes de outra pagina nao sao afetadas pela poda.
+        let other_revs = store.revisions(other.id).unwrap();
+        assert_eq!(other_revs.len(), 1);
+        assert_eq!(other_revs[0].content, "intacta\n");
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn deleting_page_cascades_revisions() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let gone = store.create_page(None, "Apagada", "", now).unwrap();
+        let kept = store.create_page(None, "Mantida", "", now).unwrap();
+
+        let gone_page = Page {
+            meta: gone.clone(),
+            blocks: vec![Block::with_text(1, BlockKind::Paragraph, "bye")],
+        };
+        let kept_page = Page {
+            meta: kept.clone(),
+            blocks: vec![Block::with_text(1, BlockKind::Paragraph, "stay")],
+        };
+        store
+            .save_page_with_revision(&gone_page, Some("bye\n"), 1_000)
+            .unwrap();
+        store
+            .save_page_with_revision(&kept_page, Some("stay\n"), 1_000)
+            .unwrap();
+
+        store
+            .conn
+            .execute("DELETE FROM pages WHERE id = ?1", params![gone.id])
+            .unwrap();
+
+        assert!(store.revisions(gone.id).unwrap().is_empty());
+        let kept_revs = store.revisions(kept.id).unwrap();
+        assert_eq!(kept_revs.len(), 1);
+        assert_eq!(kept_revs[0].content, "stay\n");
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn save_page_with_revision_rolls_back_entire_transaction_on_error() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let meta = store.create_page(None, "Original", "", now).unwrap();
+        let original = Page {
+            meta: meta.clone(),
+            blocks: vec![Block::with_text(1, BlockKind::Paragraph, "texto inicial")],
+        };
+        assert!(
+            store
+                .save_page_with_revision(&original, Some("texto inicial\n"), i64::MAX)
+                .unwrap()
+        );
+
+        let mut updated = original.clone();
+        updated.meta.title = "Nao deve persistir".into();
+        updated.blocks[0].text = "texto alterado".into();
+        assert!(
+            store
+                .save_page_with_revision(&updated, Some("texto alterado\n"), i64::MAX)
+                .is_err()
+        );
+
+        let reloaded = store.load_page(meta.id).unwrap().unwrap();
+        assert_eq!(reloaded.meta.title, "Original");
+        assert_eq!(reloaded.blocks[0].text, "texto inicial");
+        assert_eq!(store.revisions(meta.id).unwrap().len(), 1);
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
     }
 }
