@@ -220,6 +220,10 @@ pub struct App {
     pub history: History,
     pub scroll_to: Option<u64>,
     pub reset_scroll: bool,
+    /// Current vertical scroll offset of the editor `ScrollArea`, updated every frame.
+    pub editor_scroll_offset: f32,
+    /// Saved vertical scroll offset to apply once on the next editor frame.
+    pub page_scroll_restore: Option<f32>,
     pub file_hover: bool,
     pub window_title: String,
     pub pending_paste: Option<(u64, String)>,
@@ -449,6 +453,8 @@ impl App {
             },
             scroll_to: None,
             reset_scroll: true,
+            editor_scroll_offset: 0.0,
+            page_scroll_restore: None,
             file_hover: false,
             window_title: String::new(),
             pending_paste: None,
@@ -627,6 +633,32 @@ impl App {
         }
     }
 
+    /// Persists the current vertical scroll offset for `id` in `settings`.
+    /// Never modifies `pages`/`blocks` or `dirty`.
+    fn persist_page_scroll(&mut self, id: PageId) {
+        if !self.editor_scroll_offset.is_finite() {
+            return;
+        }
+        let offset = if self.editor_scroll_offset <= 0.0 {
+            0.0
+        } else {
+            self.editor_scroll_offset
+        };
+        if let Some(store) = self.store.as_mut() {
+            let key = page_scroll_key(id);
+            let _ = store.set_setting(&key, &offset.to_string());
+        }
+    }
+
+    fn load_page_scroll(&self, id: PageId) -> Option<f32> {
+        let key = page_scroll_key(id);
+        let raw = self
+            .store
+            .as_ref()
+            .and_then(|store| store.setting(&key).ok().flatten());
+        parse_page_scroll(raw.as_deref())
+    }
+
     fn load_page_from_db(&mut self, id: PageId) {
         let loaded = self
             .store
@@ -637,6 +669,12 @@ impl App {
             self.reload_pages();
             return;
         };
+        if let Some(old) = self.current
+            && old != id
+        {
+            self.persist_page_scroll(old);
+        }
+        let scroll_restore = self.load_page_scroll(id);
         let assets = self
             .store
             .as_ref()
@@ -684,6 +722,8 @@ impl App {
         self.pending = None;
         self.scroll_to = None;
         self.reset_scroll = true;
+        self.page_scroll_restore = scroll_restore;
+        self.editor_scroll_offset = scroll_restore.unwrap_or(0.0);
         self.dirty = false;
         if let Some(store) = self.store.as_mut() {
             let _ = store.set_setting("last_page", &id.to_string());
@@ -879,6 +919,8 @@ impl App {
             } else {
                 self.page = Page::placeholder();
                 self.scroll_to = None;
+                self.editor_scroll_offset = 0.0;
+                self.page_scroll_restore = None;
                 self.focus = Focus::None;
                 self.window_title.clear();
             }
@@ -1595,6 +1637,7 @@ impl App {
             Focus::Block(id) => Some(id),
             _ => None,
         };
+        self.page_scroll_restore = None;
     }
 
     pub fn undo(&mut self) {
@@ -3005,6 +3048,9 @@ impl App {
         // eframe calls `on_exit`, but saving as soon as the user clicks the
         // close button is safer on every backend.
         self.save_now();
+        if let Some(current) = self.current {
+            self.persist_page_scroll(current);
+        }
     }
 
     /// Faixa fina acima do editor para avisar sobre uma atualização.
@@ -3256,6 +3302,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_now();
+        if let Some(current) = self.current {
+            self.persist_page_scroll(current);
+        }
         if let Some(store) = self.store.as_mut() {
             let _ = store.set_setting("last_page", &self.current.unwrap_or(0).to_string());
         }
@@ -3278,6 +3327,15 @@ impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         self.palette.bg.to_normalized_gamma_f32()
     }
+}
+
+fn page_scroll_key(id: PageId) -> String {
+    format!("page_scroll:{id}")
+}
+
+fn parse_page_scroll(raw: Option<&str>) -> Option<f32> {
+    let value = raw?.trim().parse::<f32>().ok()?;
+    (value.is_finite() && value >= 0.0).then_some(if value == 0.0 { 0.0 } else { value })
 }
 
 fn banner_dismiss(ui: &mut Ui, p: &Palette) -> bool {
@@ -4729,6 +4787,162 @@ mod tests {
                 .iter()
                 .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(t) if t == markdown))
         );
+
+        drop(app);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn page_scroll_saved_on_switch_and_restored_on_return() {
+        let (mut app, db_path, a, b, c) = seeded_root_app("page-scroll-switch");
+        app.current = None;
+
+        app.load_page_from_db(a);
+        assert_eq!(app.page_scroll_restore, None);
+        assert_eq!(app.editor_scroll_offset, 0.0);
+        assert!(!app.dirty);
+
+        app.editor_scroll_offset = 412.5;
+        app.open_page(b);
+        assert_eq!(app.current, Some(b));
+        assert_eq!(app.page_scroll_restore, None);
+        assert_eq!(app.editor_scroll_offset, 0.0);
+        assert!(!app.dirty);
+        assert_eq!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .setting(&page_scroll_key(a))
+                .unwrap()
+                .as_deref(),
+            Some("412.5")
+        );
+
+        app.editor_scroll_offset = 88.0;
+        app.open_page(a);
+        assert_eq!(app.current, Some(a));
+        assert_eq!(app.page_scroll_restore, Some(412.5));
+        assert_eq!(app.editor_scroll_offset, 412.5);
+        assert!(!app.dirty);
+        assert_eq!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .setting(&page_scroll_key(b))
+                .unwrap()
+                .as_deref(),
+            Some("88")
+        );
+
+        // Unvisited page opens at top.
+        app.open_page(c);
+        assert_eq!(app.current, Some(c));
+        assert_eq!(app.page_scroll_restore, None);
+        assert_eq!(app.editor_scroll_offset, 0.0);
+
+        // Missing page must not corrupt current scroll state.
+        app.editor_scroll_offset = 175.0;
+        app.load_page_from_db(999_999);
+        assert_eq!(app.current, Some(c));
+        assert_eq!(app.editor_scroll_offset, 175.0);
+        assert_eq!(app.page_scroll_restore, None);
+        assert_eq!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .setting(&page_scroll_key(999_999))
+                .unwrap(),
+            None
+        );
+
+        drop(app);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn page_scroll_persists_on_exit_and_survives_restart() {
+        let (mut app, db_path, a, _b, _c) = seeded_root_app("page-scroll-exit");
+        app.current = None;
+        app.load_page_from_db(a);
+        app.editor_scroll_offset = 640.25;
+        assert!(!app.dirty);
+
+        eframe::App::on_exit(&mut app, None);
+        assert!(!app.dirty);
+        assert_eq!(
+            app.store
+                .as_ref()
+                .unwrap()
+                .setting(&page_scroll_key(a))
+                .unwrap()
+                .as_deref(),
+            Some("640.25")
+        );
+
+        drop(app);
+        let mut reopened = App::blank();
+        reopened.store = Some(Store::open(&db_path).unwrap());
+        reopened.boot();
+        assert_eq!(reopened.current, Some(a));
+        assert_eq!(reopened.page_scroll_restore, Some(640.25));
+        assert_eq!(reopened.editor_scroll_offset, 640.25);
+        assert!(!reopened.dirty);
+
+        drop(reopened);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn page_scroll_ignores_invalid_values() {
+        assert_eq!(parse_page_scroll(None), None);
+        assert_eq!(parse_page_scroll(Some("")), None);
+        assert_eq!(parse_page_scroll(Some("abc")), None);
+        assert_eq!(parse_page_scroll(Some("-1")), None);
+        assert_eq!(parse_page_scroll(Some("-0.5")), None);
+        assert_eq!(parse_page_scroll(Some("NaN")), None);
+        assert_eq!(parse_page_scroll(Some("inf")), None);
+        assert_eq!(parse_page_scroll(Some("-inf")), None);
+        assert_eq!(parse_page_scroll(Some("0")), Some(0.0));
+        assert_eq!(parse_page_scroll(Some("-0.0")), Some(0.0));
+        assert_eq!(parse_page_scroll(Some(" 123.5 ")), Some(123.5));
+
+        let (mut app, db_path, a, _b, _c) = seeded_root_app("page-scroll-invalid");
+        app.current = None;
+
+        for bad in ["NaN", "inf", "-inf", "-42.0", "not-a-number", ""] {
+            app.store
+                .as_mut()
+                .unwrap()
+                .set_setting(&page_scroll_key(a), bad)
+                .unwrap();
+            app.load_page_from_db(a);
+            assert_eq!(
+                app.page_scroll_restore, None,
+                "invalid value {bad:?} must not trigger restore"
+            );
+            assert_eq!(app.editor_scroll_offset, 0.0);
+        }
+
+        // Non-finite runtime offsets must not be persisted.
+        app.store
+            .as_mut()
+            .unwrap()
+            .set_setting(&page_scroll_key(a), "250")
+            .unwrap();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            app.editor_scroll_offset = bad;
+            app.persist_page_scroll(a);
+            assert_eq!(
+                app.store
+                    .as_ref()
+                    .unwrap()
+                    .setting(&page_scroll_key(a))
+                    .unwrap()
+                    .as_deref(),
+                Some("250")
+            );
+            assert!(!app.dirty);
+        }
 
         drop(app);
         let _ = std::fs::remove_file(db_path);
