@@ -1954,6 +1954,7 @@ impl App {
             || self.search.open
             || self.shortcuts_open
             || self.markdown_open
+            || self.history_open
             || self.image_viewer.is_some()
             || self.confirm_delete.is_some();
         if overlays_open {
