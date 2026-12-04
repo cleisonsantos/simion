@@ -186,7 +186,6 @@ pub struct Asset {
     pub height: u32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Revision {
     pub created_at: i64,
@@ -431,7 +430,6 @@ impl Store {
         Ok(Some(Page { meta, blocks }))
     }
 
-    #[allow(dead_code)]
     pub fn revisions(&self, page_id: PageId) -> Result<Vec<Revision>> {
         let mut stmt = self.conn.prepare(
             "SELECT created_at, size, blocks_json
@@ -832,6 +830,21 @@ impl Store {
             ],
         )?;
         Ok(self.conn.last_insert_rowid() as u64)
+    }
+
+    pub fn asset_size(&self, id: u64) -> Result<Option<(u32, u32)>> {
+        self.conn
+            .query_row(
+                "SELECT width, height FROM assets WHERE id = ?1",
+                params![id as i64],
+                |row| {
+                    let width = row.get::<_, i64>(0)?.clamp(0, u32::MAX as i64) as u32;
+                    let height = row.get::<_, i64>(1)?.clamp(0, u32::MAX as i64) as u32;
+                    Ok((width, height))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn asset(&self, id: u64) -> Result<Option<Asset>> {

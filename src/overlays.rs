@@ -10,7 +10,7 @@ use crate::emoji_data::{self, EmojiCategory};
 use crate::markdown;
 use crate::model::{Block, BlockKind};
 use crate::syntax;
-use crate::text::{format_edit_date, format_page_date, plural};
+use crate::text::{DiffLine, diff_lines, format_bytes, format_edit_date, format_page_date, plural};
 use crate::theme::{
     FONT_BODY, FONT_MEDIUM, FONT_MONO, FONT_SEMIBOLD, GUTTER, Mode, Palette, family,
 };
@@ -29,6 +29,7 @@ impl App {
         self.shortcuts_overlay(ctx);
         self.settings_overlay(ctx, &mut actions);
         self.markdown_overlay(ctx, &mut actions);
+        self.history_overlay(ctx, &mut actions);
         self.image_viewer_overlay(ctx);
         self.delete_overlay(ctx, &mut actions);
         self.toast_overlay(ctx);
@@ -572,7 +573,7 @@ impl App {
             return;
         };
         let p = self.palette;
-        let pos = menu_pos(ctx, pos, 250.0, 360.0);
+        let pos = menu_pos(ctx, pos, 250.0, 390.0);
         let mut close = false;
         let area = egui::Area::new(Id::unique("simion-page-menu"))
             .order(Order::Foreground)
@@ -651,6 +652,14 @@ impl App {
                             actions.push(Action::SelectPage(page_id));
                         }
                         actions.push(Action::OpenMarkdown);
+                        close = true;
+                    }
+                    if widgets::menu_row(ui, "Histórico da nota", None, false, false, &p).clicked()
+                    {
+                        if page_id != self.current.unwrap_or(0) {
+                            actions.push(Action::SelectPage(page_id));
+                        }
+                        actions.push(Action::OpenHistory);
                         close = true;
                     }
                     widgets::hairline(ui, &p);
@@ -1350,6 +1359,293 @@ impl App {
         });
         if close || response.should_close() {
             self.markdown_open = false;
+        }
+    }
+
+    fn history_overlay(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        if !self.history_open {
+            return;
+        }
+        if self.history_revisions_page != self.current {
+            self.refresh_history_revisions();
+        }
+        let p = self.palette;
+        let current_md = markdown::to_markdown(&self.page.blocks);
+        let mut next_selected = self.history_selected;
+        if !self.history_revisions.is_empty()
+            && !next_selected.is_some_and(|ts| {
+                self.history_revisions
+                    .iter()
+                    .any(|rev| rev.created_at == ts)
+            })
+        {
+            next_selected = Some(self.history_revisions[0].created_at);
+        }
+
+        let mut close = false;
+        let mut restored = false;
+        let width = (ctx.content_rect().width() - 64.0).min(880.0);
+        let body_height = (ctx.content_rect().height() * 0.56).clamp(260.0, 440.0);
+        let list_width = (width * 0.28).clamp(180.0, 230.0);
+        let right_width = (width - list_width - 14.0).max(240.0);
+        let diff_added_color = Color32::from_rgb(70, 170, 90);
+
+        let modal = Modal::new(Id::unique("simion-history"))
+            .backdrop_color(if p.dark {
+                Color32::from_black_alpha(150)
+            } else {
+                Color32::from_black_alpha(40)
+            })
+            .frame(
+                widgets::popup_frame(&p)
+                    .inner_margin(Margin::same(18))
+                    .corner_radius(14),
+            );
+
+        let response = modal.show(ctx, |ui| {
+            ui.set_width(width);
+            ui.label(
+                RichText::new("Histórico da nota")
+                    .size(17.0)
+                    .font(FontId::new(17.0, family(FONT_SEMIBOLD)))
+                    .color(p.text),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Compare versões salvas desta nota e restaure quando precisar.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            ui.add_space(12.0);
+
+            let selected_rev = next_selected.and_then(|ts| {
+                self.history_revisions
+                    .iter()
+                    .find(|rev| rev.created_at == ts)
+            });
+
+            ui.horizontal_top(|ui| {
+                // Lista de versões à esquerda (mais recente primeiro).
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(8)
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(list_width - 12.0);
+                            ui.set_min_height(body_height);
+                            if self.history_revisions.is_empty() {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    RichText::new("Nenhuma versão salva ainda")
+                                        .size(12.5)
+                                        .color(p.muted),
+                                );
+                            } else {
+                                ScrollArea::vertical()
+                                    .max_height(body_height)
+                                    .auto_shrink([false, false])
+                                    .id_salt("simion-history-list")
+                                    .show(ui, |ui| {
+                                        for rev in &self.history_revisions {
+                                            let is_selected = next_selected == Some(rev.created_at);
+                                            let row_w = ui.available_width().max(120.0);
+                                            let (rect, row_resp) = ui.allocate_exact_size(
+                                                vec2(row_w, 42.0),
+                                                Sense::click(),
+                                            );
+                                            if is_selected {
+                                                ui.painter().rect_filled(rect, 6, p.accent_soft);
+                                            } else if row_resp.hovered() {
+                                                ui.painter().rect_filled(rect, 6, p.hover);
+                                            }
+                                            let date =
+                                                format_page_date(rev.created_at.div_euclid(1000));
+                                            let size = format_bytes(rev.size);
+                                            ui.painter().text(
+                                                pos2(rect.left() + 8.0, rect.top() + 14.0),
+                                                Align2::LEFT_CENTER,
+                                                date,
+                                                FontId::new(12.5, family(FONT_MEDIUM)),
+                                                if is_selected { p.accent_text } else { p.text },
+                                            );
+                                            ui.painter().text(
+                                                pos2(rect.left() + 8.0, rect.top() + 30.0),
+                                                Align2::LEFT_CENTER,
+                                                size,
+                                                FontId::new(11.0, family(FONT_BODY)),
+                                                p.muted,
+                                            );
+                                            if row_resp.clicked() {
+                                                next_selected = Some(rev.created_at);
+                                            }
+                                            ui.add_space(2.0);
+                                        }
+                                    });
+                            }
+                        });
+                    });
+
+                ui.add_space(10.0);
+
+                // Prévia e diff à direita.
+                ui.vertical(|ui| {
+                    ui.set_width(right_width);
+                    if let Some(rev) = selected_rev {
+                        let date = format_page_date(rev.created_at.div_euclid(1000));
+                        let size = format_bytes(rev.size);
+                        ui.label(
+                            RichText::new(format!("Versão de {date} · {size}"))
+                                .size(12.5)
+                                .font(FontId::new(12.5, family(FONT_SEMIBOLD)))
+                                .color(p.text),
+                        );
+                        ui.add_space(6.0);
+
+                        let is_identical = rev.content == current_md;
+                        let preview_height = if is_identical {
+                            (body_height - 96.0).max(120.0)
+                        } else {
+                            ((body_height - 86.0) * 0.48).max(90.0)
+                        };
+
+                        ui.label(
+                            RichText::new("Prévia (Markdown)")
+                                .size(11.5)
+                                .font(FontId::new(11.5, family(FONT_SEMIBOLD)))
+                                .color(p.faint),
+                        );
+                        ui.add_space(3.0);
+                        egui::Frame::new()
+                            .fill(p.code_bg)
+                            .corner_radius(8)
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width((right_width - 20.0).max(180.0));
+                                ScrollArea::vertical()
+                                    .max_height(preview_height)
+                                    .auto_shrink([false, false])
+                                    .id_salt("simion-history-preview")
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&rev.content)
+                                                    .font(FontId::new(11.5, family(FONT_MONO)))
+                                                    .color(p.text),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    });
+                            });
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Diff contra a versão atual (atual → versão selecionada)")
+                                .size(11.5)
+                                .font(FontId::new(11.5, family(FONT_SEMIBOLD)))
+                                .color(p.faint),
+                        );
+                        ui.add_space(3.0);
+                        egui::Frame::new()
+                            .fill(p.code_bg)
+                            .corner_radius(8)
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width((right_width - 20.0).max(180.0));
+                                if is_identical {
+                                    ui.label(
+                                        RichText::new("Igual à versão atual")
+                                            .size(12.0)
+                                            .color(p.muted),
+                                    );
+                                } else {
+                                    let diff = diff_lines(&current_md, &rev.content);
+                                    let mut job = egui::text::LayoutJob::default();
+                                    let mono = FontId::new(11.5, family(FONT_MONO));
+                                    for (idx, line) in diff.iter().enumerate() {
+                                        let (prefix, text, color) = match line {
+                                            DiffLine::Added(s) => ("+ ", s.as_str(), diff_added_color),
+                                            DiffLine::Removed(s) => ("- ", s.as_str(), p.danger),
+                                            DiffLine::Same(s) => ("  ", s.as_str(), p.muted),
+                                        };
+                                        let suffix = if idx + 1 < diff.len() { "\n" } else { "" };
+                                        job.append(
+                                            &format!("{prefix}{text}{suffix}"),
+                                            0.0,
+                                            egui::TextFormat {
+                                                font_id: mono.clone(),
+                                                color,
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                    ScrollArea::vertical()
+                                        .max_height(preview_height)
+                                        .auto_shrink([false, false])
+                                        .id_salt("simion-history-diff")
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(job)
+                                                    .wrap()
+                                                    .selectable(true),
+                                            );
+                                        });
+                                }
+                            });
+                    } else {
+                        egui::Frame::new()
+                            .fill(p.code_bg)
+                            .corner_radius(8)
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width((right_width - 28.0).max(180.0));
+                                ui.set_min_height(body_height - 16.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Salve alterações na nota para começar a registrar versões.",
+                                    )
+                                    .size(12.5)
+                                    .color(p.muted),
+                                );
+                            });
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let selected_ts = next_selected.filter(|ts| {
+                    self.history_revisions
+                        .iter()
+                        .any(|rev| rev.created_at == *ts)
+                });
+                ui.add_enabled_ui(selected_ts.is_some(), |ui| {
+                    if widgets::primary_button(ui, "Restaurar versão", &p).clicked()
+                        && let Some(ts) = selected_ts
+                    {
+                        actions.push(Action::RestoreRevision(ts));
+                        restored = true;
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::ghost_button(ui, "Fechar", &p).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Cada salvamento com alterações cria uma versão. Máximo: 100.")
+                    .size(11.5)
+                    .color(p.faint),
+            );
+        });
+
+        self.history_selected = next_selected;
+        if !restored && (close || response.should_close()) {
+            actions.push(Action::CloseHistory);
         }
     }
 

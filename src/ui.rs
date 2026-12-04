@@ -166,22 +166,30 @@ pub fn hairline(ui: &mut Ui, p: &Palette) {
 }
 
 pub fn primary_button(ui: &mut Ui, label: &str, p: &Palette) -> Response {
+    let enabled = ui.is_enabled();
+    let text_color = if enabled { p.bg } else { p.faint };
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         FontId::new(14.0, family(FONT_SEMIBOLD)),
-        p.bg,
+        text_color,
     );
     let size = vec2(galley.size().x + 26.0, 34.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let hovered = response.hovered();
-    let fill = if hovered {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let fill = if !enabled {
+        p.hover
+    } else if response.hovered() {
         p.text.gamma_multiply(0.86)
     } else {
         p.text
     };
     ui.painter().rect_filled(rect, 8, fill);
     ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, p.bg);
+        .galley(rect.center() - galley.size() / 2.0, galley, text_color);
     response
 }
 

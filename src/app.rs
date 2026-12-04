@@ -80,6 +80,9 @@ pub enum Action {
     OpenSearch,
     OpenShortcuts,
     OpenMarkdown,
+    OpenHistory,
+    CloseHistory,
+    RestoreRevision(i64),
     OpenSettings,
     CloseSettings,
     SetTheme(Mode),
@@ -201,6 +204,10 @@ pub struct App {
     pub search: SearchState,
     pub shortcuts_open: bool,
     pub markdown_open: bool,
+    pub history_open: bool,
+    pub history_selected: Option<i64>,
+    pub history_revisions: Vec<crate::store::Revision>,
+    pub history_revisions_page: Option<PageId>,
     pub settings_open: bool,
     /// Total de blocos no SQLite, recalculado ao abrir as configurações.
     pub settings_block_count: i64,
@@ -425,6 +432,10 @@ impl App {
             search: SearchState::default(),
             shortcuts_open: false,
             markdown_open: false,
+            history_open: false,
+            history_selected: None,
+            history_revisions: Vec::new(),
+            history_revisions_page: None,
             settings_open: false,
             settings_block_count: 0,
             confirm_delete: None,
@@ -714,6 +725,7 @@ impl App {
         self.block_menu = None;
         self.code_lang_menu = None;
         self.page_menu = None;
+        self.close_history();
         self.image_viewer = None;
         self.pending_image_replace = None;
         self.pending_image_replace_until = 0.0;
@@ -1159,6 +1171,7 @@ impl App {
                 self.dirty = false;
                 self.last_save = self.now;
                 self.saved_flash = self.now;
+                self.history_revisions_page = None;
                 if let Some(meta) = self.pages.iter_mut().find(|page| page.id == id) {
                     meta.title = self.page.meta.title.clone();
                     meta.icon = self.page.meta.icon.clone();
@@ -1192,7 +1205,143 @@ impl App {
     fn open_settings(&mut self) {
         self.settings_open = true;
         self.page_menu = None;
+        self.close_history();
         self.refresh_block_count();
+    }
+
+    pub(crate) fn close_history(&mut self) {
+        self.history_open = false;
+        self.history_selected = None;
+        self.history_revisions.clear();
+        self.history_revisions_page = None;
+    }
+
+    pub(crate) fn refresh_history_revisions(&mut self) {
+        let Some(page_id) = self.current else {
+            self.history_revisions.clear();
+            self.history_revisions_page = None;
+            self.history_selected = None;
+            return;
+        };
+        let mut revisions = self
+            .store
+            .as_ref()
+            .and_then(|store| store.revisions(page_id).ok())
+            .unwrap_or_default();
+        revisions.reverse();
+        self.history_revisions_page = Some(page_id);
+        if !self
+            .history_selected
+            .is_some_and(|ts| revisions.iter().any(|rev| rev.created_at == ts))
+        {
+            self.history_selected = revisions.first().map(|rev| rev.created_at);
+        }
+        self.history_revisions = revisions;
+    }
+
+    fn open_history(&mut self) {
+        self.history_open = true;
+        self.history_selected = None;
+        self.page_menu = None;
+        self.settings_open = false;
+        self.markdown_open = false;
+        self.shortcuts_open = false;
+        self.search.open = false;
+        self.image_viewer = None;
+        self.confirm_delete = None;
+        self.refresh_history_revisions();
+    }
+
+    pub fn restore_revision(&mut self, created_at: i64) {
+        let Some(page_id) = self.current else {
+            return;
+        };
+        let target = {
+            let Some(store) = self.store.as_ref() else {
+                return;
+            };
+            match store.revisions(page_id) {
+                Ok(revisions) => revisions
+                    .into_iter()
+                    .find(|rev| rev.created_at == created_at),
+                Err(err) => {
+                    self.toast(format!("Erro ao carregar histórico: {err}"));
+                    return;
+                }
+            }
+        };
+        let Some(target) = target else {
+            return;
+        };
+
+        let current_md = markdown::to_markdown(&self.page.blocks);
+        if current_md != target.content {
+            if self.dirty {
+                self.save_now();
+            } else if let Some(store) = self.store.as_mut() {
+                let created_at_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64;
+                let _ = store.save_page_with_revision(&self.page, Some(&current_md), created_at_ms);
+            }
+        }
+
+        let drafts = markdown::parse_revision_blocks(&target.content);
+        let mut restored_blocks = Vec::with_capacity(drafts.len().max(1));
+        let mut restored_asset_sizes: Vec<(u64, (u32, u32))> = Vec::new();
+        for draft in drafts {
+            if draft.kind == BlockKind::Image {
+                let size = draft.text.parse::<u64>().ok().and_then(|asset_id| {
+                    self.store
+                        .as_ref()
+                        .and_then(|store| store.asset_size(asset_id).ok().flatten())
+                        .map(|size| (asset_id, size))
+                });
+                let Some((asset_id, size)) = size else {
+                    continue;
+                };
+                restored_asset_sizes.push((asset_id, size));
+            }
+            restored_blocks.push(draft.into_block(self.ids.next()));
+        }
+        if restored_blocks.is_empty() {
+            restored_blocks.push(Block::new(self.ids.next(), BlockKind::Paragraph));
+        }
+
+        self.begin_change();
+        self.page.blocks = restored_blocks;
+        for (asset_id, size) in restored_asset_sizes {
+            self.asset_sizes.insert(asset_id, size);
+            self.broken_assets.remove(&asset_id);
+        }
+        self.block_heights.clear();
+        self.block_rows.clear();
+        self.block_rects.clear();
+        self.block_galleys.clear();
+        self.cursors.clear();
+        self.hover_block = None;
+        self.block_selection = None;
+        self.text_span = None;
+        self.text_anchor = None;
+        self.text_dragging = false;
+        self.native_drag_origin = None;
+        self.slash = None;
+        let first_block_id = self.page.blocks[0].id;
+        self.focus = Focus::Block(first_block_id);
+        self.cursors.insert(first_block_id, (0, 0));
+        self.pending = Some(PendingFocus {
+            target: Focus::Block(first_block_id),
+            range: Some((0, 0)),
+            select_all: false,
+        });
+        self.scroll_to = Some(first_block_id);
+        self.page_scroll_restore = None;
+        self.end_change();
+
+        self.history_revisions_page = None;
+        self.toast("Versão restaurada");
     }
 
     fn refresh_block_count(&mut self) {
@@ -1628,6 +1777,7 @@ impl App {
         }
         self.block_selection = None;
         self.slash = None;
+        self.close_history();
         self.history.typing = None;
         let range = match self.focus {
             Focus::Block(id) => self.cursors.get(&id).map(|&(a, b)| (b, a)),
@@ -1932,12 +2082,20 @@ impl App {
             }
             Action::OpenShortcuts => {
                 self.shortcuts_open = true;
+                self.close_history();
                 self.page_menu = None;
             }
             Action::OpenMarkdown => {
                 self.markdown_open = true;
                 self.settings_open = false;
+                self.close_history();
                 self.page_menu = None;
+            }
+            Action::OpenHistory => self.open_history(),
+            Action::CloseHistory => self.close_history(),
+            Action::RestoreRevision(created_at) => {
+                self.close_history();
+                self.restore_revision(created_at);
             }
             Action::CheckUpdates => self.start_update_check(ctx, true),
             Action::StartDownload => {
@@ -2173,6 +2331,7 @@ impl App {
         self.page_menu = None;
         self.block_menu = None;
         self.code_lang_menu = None;
+        self.close_history();
         self.close_emoji_picker();
     }
 
@@ -2286,6 +2445,12 @@ impl App {
         if self.markdown_open {
             if self.consume(ctx, Key::Escape, Modifiers::NONE) {
                 self.markdown_open = false;
+            }
+            return;
+        }
+        if self.history_open {
+            if self.consume(ctx, Key::Escape, Modifiers::NONE) {
+                self.close_history();
             }
             return;
         }
@@ -2598,6 +2763,7 @@ impl App {
         let overlays_open = self.search.open
             || self.shortcuts_open
             || self.markdown_open
+            || self.history_open
             || self.settings_open
             || self.image_viewer.is_some()
             || self.block_menu.is_some()
@@ -5003,6 +5169,143 @@ mod tests {
         assert_eq!(revs_after_edit[1].content, expected_v2);
         assert_eq!(revs_after_edit[1].size, expected_v2.len() as i64);
         assert!(revs_after_edit[1].created_at > revs_after_edit[0].created_at);
+
+        drop(app);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn restore_revision_is_single_undo_step_and_preserves_title_and_icon() {
+        let (mut app, db_path, a, _b, _c) = seeded_root_app("restore-revision-undo");
+        app.current = None;
+        app.load_page_from_db(a);
+
+        // Grava v1.
+        app.begin_change();
+        app.page.meta.title = "Título original".to_owned();
+        app.page.meta.icon = "📝".to_owned();
+        app.page.blocks = vec![
+            Block::with_text(app.ids.next(), BlockKind::Heading1, "Versão 1"),
+            Block::with_text(app.ids.next(), BlockKind::Paragraph, "Conteúdo antigo"),
+        ];
+        app.end_change();
+        app.save_now();
+
+        let ts_v1 = app.store.as_ref().unwrap().revisions(a).unwrap()[0].created_at;
+
+        // Edita para v2 (sem salvar ainda, para validar que restore_revision salva antes).
+        app.begin_change();
+        app.page.meta.title = "Título atual".to_owned();
+        app.page.meta.icon = "🚀".to_owned();
+        app.page.blocks = vec![
+            Block::with_text(app.ids.next(), BlockKind::Heading1, "Versão 2"),
+            Block::with_text(app.ids.next(), BlockKind::Paragraph, "Conteúdo novo"),
+            Block::with_text(app.ids.next(), BlockKind::Bullet, "Item extra"),
+        ];
+        app.end_change();
+        let pre_restore_texts: Vec<(BlockKind, String)> = app
+            .page
+            .blocks
+            .iter()
+            .map(|b| (b.kind, b.text.clone()))
+            .collect();
+        let undo_len_before = app.history.undo.len();
+
+        // Restaura v1.
+        app.restore_revision(ts_v1);
+
+        assert!(app.dirty);
+        assert_eq!(app.page.meta.title, "Título atual");
+        assert_eq!(app.page.meta.icon, "🚀");
+        assert_eq!(app.page.blocks.len(), 2);
+        assert_eq!(app.page.blocks[0].kind, BlockKind::Heading1);
+        assert_eq!(app.page.blocks[0].text, "Versão 1");
+        assert_eq!(app.page.blocks[1].kind, BlockKind::Paragraph);
+        assert_eq!(app.page.blocks[1].text, "Conteúdo antigo");
+        assert_eq!(app.focus, Focus::Block(app.page.blocks[0].id));
+        assert_eq!(app.cursors.get(&app.page.blocks[0].id), Some(&(0, 0)));
+        assert_eq!(app.scroll_to, Some(app.page.blocks[0].id));
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.text.as_str()),
+            Some("Versão restaurada")
+        );
+
+        // O estado v2 pré-restauração foi salvo como revisão antes de substituir.
+        let revs = app.store.as_ref().unwrap().revisions(a).unwrap();
+        assert_eq!(revs.len(), 2);
+        assert!(revs[1].content.contains("Conteúdo novo"));
+
+        // Restauração adicionou exatamente 1 entrada no undo.
+        assert_eq!(app.history.undo.len(), undo_len_before + 1);
+
+        // Um único undo() volta ao estado pré-restauração (v2).
+        app.undo();
+        let after_undo_texts: Vec<(BlockKind, String)> = app
+            .page
+            .blocks
+            .iter()
+            .map(|b| (b.kind, b.text.clone()))
+            .collect();
+        assert_eq!(after_undo_texts, pre_restore_texts);
+
+        drop(app);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn restore_revision_keeps_existing_images_and_drops_orphans() {
+        let (mut app, db_path, a, _b, _c) = seeded_root_app("restore-revision-images");
+        app.current = None;
+        app.load_page_from_db(a);
+
+        let valid_asset = app
+            .store
+            .as_ref()
+            .unwrap()
+            .insert_asset(a, "image/png", &[1, 2, 3, 4], 320, 180)
+            .unwrap();
+        let missing_asset = valid_asset + 999;
+
+        app.page.blocks = vec![
+            Block::with_text(app.ids.next(), BlockKind::Paragraph, "Com imagem"),
+            Block::with_text(app.ids.next(), BlockKind::Image, &valid_asset.to_string()),
+            Block::with_text(app.ids.next(), BlockKind::Image, &missing_asset.to_string()),
+        ];
+        app.dirty = true;
+        app.save_now();
+        let ts_v1 = app.store.as_ref().unwrap().revisions(a).unwrap()[0].created_at;
+
+        // Troca os blocos para outra versão.
+        app.page.blocks = vec![Block::with_text(
+            app.ids.next(),
+            BlockKind::Paragraph,
+            "Sem imagem",
+        )];
+        app.asset_sizes.clear();
+        app.dirty = true;
+        app.save_now();
+
+        // Restaura v1: imagem existente sobrevive e órfã é descartada.
+        app.restore_revision(ts_v1);
+        assert_eq!(app.page.blocks.len(), 2);
+        assert_eq!(app.page.blocks[0].kind, BlockKind::Paragraph);
+        assert_eq!(app.page.blocks[0].text, "Com imagem");
+        assert_eq!(app.page.blocks[1].kind, BlockKind::Image);
+        assert_eq!(app.page.blocks[1].text, valid_asset.to_string());
+        assert_eq!(app.asset_sizes.get(&valid_asset), Some(&(320, 180)));
+
+        // Restaurar quando já está igual não duplica revisão espelho.
+        let revs_before = app.store.as_ref().unwrap().revisions(a).unwrap().len();
+        app.page.blocks = vec![Block::with_text(
+            app.ids.next(),
+            BlockKind::Paragraph,
+            "Sem imagem",
+        )];
+        app.dirty = false;
+        let ts_v2 = app.store.as_ref().unwrap().revisions(a).unwrap()[1].created_at;
+        app.restore_revision(ts_v2);
+        let revs_after = app.store.as_ref().unwrap().revisions(a).unwrap().len();
+        assert_eq!(revs_after, revs_before);
 
         drop(app);
         let _ = std::fs::remove_file(db_path);

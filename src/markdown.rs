@@ -662,10 +662,33 @@ fn parse_block_line(line: &str) -> Option<(BlockKind, String)> {
     None
 }
 
+fn parse_simion_image_line(content_trimmed: &str) -> Option<&str> {
+    let rest = content_trimmed.strip_prefix("![imagem](simion-asset:")?;
+    let id = rest.strip_suffix(')')?;
+    if id.is_empty() || id.contains(')') || id.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(id)
+}
+
 /// Parse markdown into block drafts. When `merge_paragraphs` is true, plain
 /// lines separated by single newlines are joined into one paragraph (the way
 /// markdown renders them).
 pub fn parse_blocks(markdown: &str, merge_paragraphs: bool) -> Vec<BlockDraft> {
+    parse_blocks_inner(markdown, merge_paragraphs, false)
+}
+
+/// Parse revision markdown back into block drafts, restoring `BlockKind::Image`
+/// blocks serialized as `![imagem](simion-asset:<id>)`.
+pub fn parse_revision_blocks(markdown: &str) -> Vec<BlockDraft> {
+    parse_blocks_inner(markdown, true, true)
+}
+
+fn parse_blocks_inner(
+    markdown: &str,
+    merge_paragraphs: bool,
+    parse_simion_assets: bool,
+) -> Vec<BlockDraft> {
     let normalized = markdown.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let mut out: Vec<BlockDraft> = Vec::new();
@@ -718,6 +741,17 @@ pub fn parse_blocks(markdown: &str, merge_paragraphs: bool) -> Vec<BlockDraft> {
 
         if content_trimmed.trim().is_empty() {
             after_blank = true;
+            i += 1;
+            continue;
+        }
+
+        if parse_simion_assets && let Some(asset_id) = parse_simion_image_line(content_trimmed) {
+            out.push(BlockDraft {
+                kind: BlockKind::Image,
+                text: asset_id.to_owned(),
+                indent,
+                ..Default::default()
+            });
             i += 1;
             continue;
         }
@@ -799,6 +833,8 @@ pub fn parse_blocks(markdown: &str, merge_paragraphs: bool) -> Vec<BlockDraft> {
                         let next_trimmed = next.trim_end();
                         if next_trimmed.trim().is_empty()
                             || next_indent != indent
+                            || (parse_simion_assets
+                                && parse_simion_image_line(next_trimmed).is_some())
                             || parse_block_line(lines[i]).is_some()
                             || lines[i].starts_with("```")
                         {
@@ -1696,5 +1732,43 @@ mod tests {
         assert_eq!(input, snapshot);
         assert!(html.contains("<h1>Título</h1>"));
         assert!(html.contains("<strong>negrito</strong>"));
+    }
+
+    #[test]
+    fn parse_revision_blocks_roundtrips_image_blocks_without_touching_code() {
+        let blocks = vec![
+            Block::with_text(1, BlockKind::Heading1, "Galeria"),
+            Block::with_text(2, BlockKind::Paragraph, "Antes da imagem"),
+            Block::with_text(3, BlockKind::Image, "42"),
+            Block {
+                id: 4,
+                kind: BlockKind::Code,
+                text: "![imagem](simion-asset:99)".to_owned(),
+                lang: "markdown".to_owned(),
+                ..Block::new(4, BlockKind::Code)
+            },
+            Block::with_text(5, BlockKind::Paragraph, "Depois da imagem"),
+        ];
+
+        let md = to_markdown(&blocks);
+        assert!(md.contains("![imagem](simion-asset:42)"));
+
+        let parsed: Vec<Block> = parse_revision_blocks(&md)
+            .into_iter()
+            .enumerate()
+            .map(|(i, draft)| draft.into_block(i as u64 + 1))
+            .collect();
+
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].kind, BlockKind::Heading1);
+        assert_eq!(parsed[0].text, "Galeria");
+        assert_eq!(parsed[1].kind, BlockKind::Paragraph);
+        assert_eq!(parsed[1].text, "Antes da imagem");
+        assert_eq!(parsed[2].kind, BlockKind::Image);
+        assert_eq!(parsed[2].text, "42");
+        assert_eq!(parsed[3].kind, BlockKind::Code);
+        assert_eq!(parsed[3].text, "![imagem](simion-asset:99)");
+        assert_eq!(parsed[4].kind, BlockKind::Paragraph);
+        assert_eq!(parsed[4].text, "Depois da imagem");
     }
 }
