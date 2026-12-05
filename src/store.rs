@@ -492,52 +492,21 @@ impl Store {
 
         let mut inserted = false;
         if let Some(content) = revision_md {
-            let latest: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT created_at, blocks_json
-                     FROM revisions
-                     WHERE page_id = ?1
-                     ORDER BY created_at DESC
-                     LIMIT 1",
-                    params![page.meta.id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-
-            let unchanged = latest
-                .as_ref()
-                .is_some_and(|(_, latest_content)| latest_content == content);
-            if !unchanged {
-                let created_at = match latest {
-                    Some((last_created_at, _)) if created_at_ms <= last_created_at => {
-                        last_created_at
-                            .checked_add(1)
-                            .ok_or_else(|| anyhow::anyhow!("estouro de timestamp de revisão"))?
-                    }
-                    _ => created_at_ms,
-                };
-                let size = i64::try_from(content.len()).context("tamanho da revisão excede i64")?;
-                tx.execute(
-                    "INSERT INTO revisions (page_id, created_at, blocks_json, size)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![page.meta.id, created_at, content, size],
-                )?;
-                tx.execute(
-                    "DELETE FROM revisions
-                     WHERE page_id = ?1
-                       AND created_at NOT IN (
-                           SELECT created_at
-                           FROM revisions
-                           WHERE page_id = ?1
-                           ORDER BY created_at DESC
-                           LIMIT ?2
-                       )",
-                    params![page.meta.id, MAX_REVISIONS_PER_PAGE],
-                )?;
-                inserted = true;
-            }
+            inserted = insert_revision_tx(&tx, page.meta.id, content, created_at_ms)?;
         }
 
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn record_revision(
+        &mut self,
+        page_id: PageId,
+        content: &str,
+        created_at_ms: i64,
+    ) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let inserted = insert_revision_tx(&tx, page_id, content, created_at_ms)?;
         tx.commit()?;
         Ok(inserted)
     }
@@ -932,6 +901,58 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+fn insert_revision_tx(
+    tx: &rusqlite::Transaction<'_>,
+    page_id: PageId,
+    content: &str,
+    created_at_ms: i64,
+) -> Result<bool> {
+    let latest: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT created_at, blocks_json
+             FROM revisions
+             WHERE page_id = ?1
+             ORDER BY created_at DESC
+             LIMIT 1",
+            params![page_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    let unchanged = latest
+        .as_ref()
+        .is_some_and(|(_, latest_content)| latest_content == content);
+    if unchanged {
+        return Ok(false);
+    }
+
+    let created_at = match latest {
+        Some((last_created_at, _)) if created_at_ms <= last_created_at => last_created_at
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("estouro de timestamp de revisão"))?,
+        _ => created_at_ms,
+    };
+    let size = i64::try_from(content.len()).context("tamanho da revisão excede i64")?;
+    tx.execute(
+        "INSERT INTO revisions (page_id, created_at, blocks_json, size)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![page_id, created_at, content, size],
+    )?;
+    tx.execute(
+        "DELETE FROM revisions
+         WHERE page_id = ?1
+           AND created_at NOT IN (
+               SELECT created_at
+               FROM revisions
+               WHERE page_id = ?1
+               ORDER BY created_at DESC
+               LIMIT ?2
+           )",
+        params![page_id, MAX_REVISIONS_PER_PAGE],
+    )?;
+    Ok(true)
 }
 
 /// Pai da pagina: `None` quando a pagina nao existe, `Some(None)` quando e raiz.
@@ -2057,6 +2078,53 @@ mod tests {
         assert_eq!(reloaded.meta.title, "Original");
         assert_eq!(reloaded.blocks[0].text, "texto inicial");
         assert_eq!(store.revisions(meta.id).unwrap().len(), 1);
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn record_revision_deduplicates_orders_prunes_and_preserves_updated_at() {
+        let (mut store, path) = blank_store();
+        let initial_updated_at = 1_700_000_123;
+        let meta = store
+            .create_page(None, "Debounce", "", initial_updated_at)
+            .unwrap();
+        let page = Page {
+            meta: meta.clone(),
+            blocks: vec![Block::with_text(1, BlockKind::Paragraph, "Conteúdo salvo")],
+        };
+        store.save_page(&page).unwrap();
+
+        assert!(
+            store
+                .record_revision(meta.id, "Conteúdo salvo\n", 1_000)
+                .unwrap()
+        );
+        // Mesmo conteúdo não duplica.
+        assert!(
+            !store
+                .record_revision(meta.id, "Conteúdo salvo\n", 2_000)
+                .unwrap()
+        );
+        // Novo conteúdo avança timestamp mesmo com relógio <= anterior.
+        assert!(
+            store
+                .record_revision(meta.id, "Segunda versão\n", 1_000)
+                .unwrap()
+        );
+
+        let revs = store.revisions(meta.id).unwrap();
+        assert_eq!(revs.len(), 2);
+        assert_eq!(revs[0].created_at, 1_000);
+        assert_eq!(revs[1].created_at, 1_001);
+        assert_eq!(revs[1].content, "Segunda versão\n");
+
+        // updated_at e blocos não foram alterados por record_revision.
+        let reloaded = store.load_page(meta.id).unwrap().unwrap();
+        assert_eq!(reloaded.meta.updated_at, initial_updated_at);
+        assert_eq!(reloaded.blocks.len(), 1);
+        assert_eq!(reloaded.blocks[0].text, "Conteúdo salvo");
 
         drop(store);
         let _ = std::fs::remove_file(path);

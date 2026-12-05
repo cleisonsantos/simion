@@ -153,6 +153,8 @@ pub struct App {
     pub last_edit: f64,
     pub last_save: f64,
     pub saved_flash: f64,
+    pub revision_pending: bool,
+    pub revision_due_at: f64,
 
     pub focus: Focus,
     pub pending: Option<PendingFocus>,
@@ -259,6 +261,7 @@ pub struct History {
 
 const EDIT_HISTORY_LIMIT: usize = 50;
 const PAGE_MOVE_HISTORY_LIMIT: usize = 50;
+const REVISION_DEBOUNCE_SECS: f64 = 60.0;
 
 /// Onde uma pagina estava: pai, `sort` gravado e posicao efetiva entre as
 /// irmas. O `sort` sozinho nao basta: paginas criadas sem nenhum movimento
@@ -394,6 +397,8 @@ impl App {
             last_edit: 0.0,
             last_save: 0.0,
             saved_flash: 0.0,
+            revision_pending: false,
+            revision_due_at: 0.0,
             focus: Focus::None,
             pending: None,
             cursors: HashMap::new(),
@@ -737,6 +742,7 @@ impl App {
         self.page_scroll_restore = scroll_restore;
         self.editor_scroll_offset = scroll_restore.unwrap_or(0.0);
         self.dirty = false;
+        self.clear_revision_pending();
         if let Some(store) = self.store.as_mut() {
             let _ = store.set_setting("last_page", &id.to_string());
         }
@@ -924,6 +930,7 @@ impl App {
         if affected_current {
             self.current = None;
             self.dirty = false;
+            self.clear_revision_pending();
             self.history.undo.clear();
             self.history.redo.clear();
             if let Some(next) = self.pages.first().map(|page| page.id) {
@@ -1148,7 +1155,19 @@ impl App {
         self.toast("Movimento refeito");
     }
 
-    pub fn save_now(&mut self) {
+    fn mark_revision_pending(&mut self) {
+        self.revision_pending = true;
+        self.revision_due_at = self.now + REVISION_DEBOUNCE_SECS;
+    }
+
+    fn clear_revision_pending(&mut self) {
+        self.revision_pending = false;
+        self.revision_due_at = 0.0;
+    }
+
+    /// Persiste a página atual no SQLite sem gravar revisão no histórico.
+    /// Usado pelo autosave rápido; agenda a revisão automática para 60 s depois.
+    pub fn save_page_without_revision(&mut self) {
         if !self.dirty {
             return;
         }
@@ -1160,15 +1179,91 @@ impl App {
         };
         let previous_updated_at = self.page.meta.updated_at;
         self.page.meta.updated_at = unix_now();
+        match store.save_page(&self.page) {
+            Ok(()) => {
+                self.dirty = false;
+                self.last_save = self.now;
+                self.saved_flash = self.now;
+                self.mark_revision_pending();
+                if let Some(meta) = self.pages.iter_mut().find(|page| page.id == id) {
+                    meta.title = self.page.meta.title.clone();
+                    meta.icon = self.page.meta.icon.clone();
+                    meta.updated_at = self.page.meta.updated_at;
+                }
+            }
+            Err(err) => {
+                self.page.meta.updated_at = previous_updated_at;
+                self.toast(format!("Erro ao salvar: {err}"));
+            }
+        }
+    }
+
+    /// Grava revisão pendente após 60 s contínuos sem editar.
+    /// Não reescreve blocos nem altera `updated_at`.
+    pub fn maybe_record_idle_revision(&mut self) {
+        if self.dirty {
+            let due_from_edit = self.last_edit + REVISION_DEBOUNCE_SECS;
+            if !self.revision_pending || due_from_edit > self.revision_due_at {
+                self.revision_pending = true;
+                self.revision_due_at = due_from_edit;
+            }
+            return;
+        }
+        if !self.revision_pending || self.now < self.revision_due_at {
+            return;
+        }
+        let Some(id) = self.current else {
+            self.clear_revision_pending();
+            return;
+        };
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
         let revision_md = markdown::to_markdown(&self.page.blocks);
-        let created_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(i64::MAX as u128) as i64;
+        let created_at_ms = unix_now_ms();
+        match store.record_revision(id, &revision_md, created_at_ms) {
+            Ok(_) => {
+                self.clear_revision_pending();
+                self.history_revisions_page = None;
+            }
+            Err(err) => {
+                self.revision_due_at = self.now + REVISION_DEBOUNCE_SECS;
+                self.toast(format!("Erro ao salvar histórico: {err}"));
+            }
+        }
+    }
+
+    pub fn save_now(&mut self) {
+        if !self.dirty && !self.revision_pending {
+            return;
+        }
+        let Some(id) = self.current else {
+            self.clear_revision_pending();
+            return;
+        };
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        let revision_md = markdown::to_markdown(&self.page.blocks);
+        let created_at_ms = unix_now_ms();
+        if !self.dirty {
+            match store.record_revision(id, &revision_md, created_at_ms) {
+                Ok(_) => {
+                    self.clear_revision_pending();
+                    self.history_revisions_page = None;
+                }
+                Err(err) => {
+                    self.toast(format!("Erro ao salvar: {err}"));
+                }
+            }
+            return;
+        }
+        let previous_updated_at = self.page.meta.updated_at;
+        self.page.meta.updated_at = unix_now();
         match store.save_page_with_revision(&self.page, Some(&revision_md), created_at_ms) {
             Ok(_) => {
                 self.dirty = false;
+                self.clear_revision_pending();
                 self.last_save = self.now;
                 self.saved_flash = self.now;
                 self.history_revisions_page = None;
@@ -1276,15 +1371,10 @@ impl App {
 
         let current_md = markdown::to_markdown(&self.page.blocks);
         if current_md != target.content {
-            if self.dirty {
+            if self.dirty || self.revision_pending {
                 self.save_now();
             } else if let Some(store) = self.store.as_mut() {
-                let created_at_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .min(i64::MAX as u128) as i64;
-                let _ = store.save_page_with_revision(&self.page, Some(&current_md), created_at_ms);
+                let _ = store.record_revision(page_id, &current_md, unix_now_ms());
             }
         }
 
@@ -1661,6 +1751,7 @@ impl App {
     pub fn end_change(&mut self) {
         self.dirty = true;
         self.last_edit = self.now;
+        self.mark_revision_pending();
         self.flush_history(true);
     }
 
@@ -1700,6 +1791,7 @@ impl App {
         self.history.last = self.editor_snapshot();
         self.history.hash = hash_page(&self.page);
         self.history.pushed_at = self.now;
+        self.mark_revision_pending();
     }
 
     pub fn flush_history(&mut self, force: bool) {
@@ -1808,6 +1900,7 @@ impl App {
         self.history.pushed_at = self.now;
         self.dirty = true;
         self.last_edit = self.now;
+        self.mark_revision_pending();
     }
 
     pub fn redo(&mut self) {
@@ -1822,6 +1915,7 @@ impl App {
         self.history.pushed_at = self.now;
         self.dirty = true;
         self.last_edit = self.now;
+        self.mark_revision_pending();
     }
 
     // -----------------------------------------------------------------------
@@ -2320,7 +2414,7 @@ impl App {
     }
 
     pub fn open_search(&mut self) {
-        self.save_now();
+        self.save_page_without_revision();
         self.search.open = true;
         self.search.focus_pending = true;
         self.search.selected = 0;
@@ -3179,8 +3273,9 @@ impl App {
         let idle = self.now - self.last_edit;
         let focused = ctx.input(|input| input.focused);
         if self.dirty && (idle > 0.6 || (!focused && idle > 0.15)) {
-            self.save_now();
+            self.save_page_without_revision();
         }
+        self.maybe_record_idle_revision();
 
         let title = if self.current.is_some() {
             format!("{} — Simion", self.title())
@@ -3202,6 +3297,10 @@ impl App {
             .is_some_and(|toast| self.now < toast.until + 0.4);
         if toast_active || self.now - self.saved_flash < 1.6 {
             ctx.request_repaint_after(Duration::from_millis(120));
+        } else if self.revision_pending && self.revision_due_at.is_finite() && self.now.is_finite()
+        {
+            let remaining = (self.revision_due_at - self.now).clamp(0.05, REVISION_DEBOUNCE_SECS);
+            ctx.request_repaint_after(Duration::from_secs_f64(remaining));
         }
         if self
             .toast
@@ -3499,6 +3598,14 @@ impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         self.palette.bg.to_normalized_gamma_f32()
     }
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
 }
 
 fn page_scroll_key(id: PageId) -> String {
@@ -5306,6 +5413,151 @@ mod tests {
         app.restore_revision(ts_v2);
         let revs_after = app.store.as_ref().unwrap().revisions(a).unwrap().len();
         assert_eq!(revs_after, revs_before);
+
+        drop(app);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn idle_revision_debounce_waits_60s_resets_on_edit_and_flushes_on_explicit_save() {
+        let (mut app, db_path, a, b, _c) = seeded_root_app("idle-revision-debounce");
+        app.current = None;
+        app.now = 100.0;
+        app.load_page_from_db(a);
+
+        // Página sem alteração não cria revisão nem agenda pendência.
+        assert!(!app.dirty);
+        assert!(!app.revision_pending);
+        app.set_theme(Mode::Dark);
+        assert!(!app.dirty);
+        assert!(!app.revision_pending);
+        app.now += 120.0;
+        app.maybe_record_idle_revision();
+        assert!(app.store.as_ref().unwrap().revisions(a).unwrap().is_empty());
+
+        // 1) Edita bloco e persiste sem revisão (autosave rápido): blocos vão pro SQLite,
+        // mas nenhuma revisão nasce antes de 60 s.
+        app.begin_change();
+        app.page.blocks = vec![Block::with_text(
+            app.ids.next(),
+            BlockKind::Paragraph,
+            "Versão 1",
+        )];
+        app.end_change();
+        let expected_v1 = markdown::to_markdown(&app.page.blocks);
+        app.save_page_without_revision();
+
+        assert!(!app.dirty);
+        assert!(app.revision_pending);
+        let persisted = app.store.as_ref().unwrap().load_page(a).unwrap().unwrap();
+        assert_eq!(persisted.blocks[0].text, "Versão 1");
+        let saved_updated_at = persisted.meta.updated_at;
+        assert!(app.store.as_ref().unwrap().revisions(a).unwrap().is_empty());
+
+        // Avança 59 s: ainda 0 revisões.
+        app.now += 59.0;
+        app.maybe_record_idle_revision();
+        assert!(app.revision_pending);
+        assert!(app.store.as_ref().unwrap().revisions(a).unwrap().is_empty());
+
+        // Marca cache de histórico como preenchido para verificar invalidação.
+        app.history_revisions_page = Some(a);
+
+        // Avança +1 s (60 s completos): 1 revisão com Markdown correto e sem alterar updated_at.
+        app.now += 1.0;
+        app.maybe_record_idle_revision();
+        assert!(!app.revision_pending);
+        assert_eq!(app.history_revisions_page, None);
+        let revs = app.store.as_ref().unwrap().revisions(a).unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].content, expected_v1);
+        let after_rev_page = app.store.as_ref().unwrap().load_page(a).unwrap().unwrap();
+        assert_eq!(after_rev_page.meta.updated_at, saved_updated_at);
+
+        // Chamadas repetidas (ou pendência com mesmo conteúdo) não duplicam.
+        app.maybe_record_idle_revision();
+        app.revision_pending = true;
+        app.revision_due_at = app.now;
+        app.maybe_record_idle_revision();
+        assert_eq!(app.store.as_ref().unwrap().revisions(a).unwrap().len(), 1);
+
+        // 2) Nova edição reinicia a janela de 60 s.
+        app.begin_change();
+        app.page.blocks[0].text = "Versão 2a".to_owned();
+        app.end_change();
+        app.save_page_without_revision();
+
+        app.now += 40.0;
+        app.maybe_record_idle_revision();
+        assert_eq!(app.store.as_ref().unwrap().revisions(a).unwrap().len(), 1);
+
+        // Nova edição antes de fechar 60 s (simulando edição direta via editor antes do autosave).
+        app.page.blocks[0].text = "Versão 2b".to_owned();
+        app.dirty = true;
+        app.last_edit = app.now;
+        let expected_v2b = markdown::to_markdown(&app.page.blocks);
+
+        // Mesmo cruzando os 60 s da edição anterior, a edição recente adia a revisão.
+        app.now += 25.0;
+        app.maybe_record_idle_revision();
+        assert_eq!(app.store.as_ref().unwrap().revisions(a).unwrap().len(), 1);
+
+        // Persiste sem revisão e confirma nova janela cheia de 60 s.
+        app.save_page_without_revision();
+        app.now += 59.0;
+        app.maybe_record_idle_revision();
+        assert_eq!(app.store.as_ref().unwrap().revisions(a).unwrap().len(), 1);
+
+        app.now += 1.0;
+        app.maybe_record_idle_revision();
+        let revs = app.store.as_ref().unwrap().revisions(a).unwrap();
+        assert_eq!(revs.len(), 2);
+        assert_eq!(revs[1].content, expected_v2b);
+        assert!(!app.revision_pending);
+
+        // 3) save_now() antes do prazo (Ctrl+S / fechamento) grava revisão na hora e limpa pendência.
+        app.begin_change();
+        app.page.blocks[0].text = "Versão 3".to_owned();
+        app.end_change();
+        let expected_v3 = markdown::to_markdown(&app.page.blocks);
+        app.save_page_without_revision();
+        assert!(!app.dirty);
+        assert!(app.revision_pending);
+
+        app.now += 10.0;
+        app.save_now();
+        assert!(!app.revision_pending);
+        let revs = app.store.as_ref().unwrap().revisions(a).unwrap();
+        assert_eq!(revs.len(), 3);
+        assert_eq!(revs[2].content, expected_v3);
+
+        // Avançar o tempo depois do save_now() não gera duplicata.
+        app.now += 100.0;
+        app.maybe_record_idle_revision();
+        assert_eq!(app.store.as_ref().unwrap().revisions(a).unwrap().len(), 3);
+
+        // 4) Troca de página após autosave rápido também grava a revisão pendente da página anterior
+        // e não cria revisão na página de destino sem alterações.
+        app.begin_change();
+        app.page.blocks[0].text = "Versão 4".to_owned();
+        app.end_change();
+        let expected_v4 = markdown::to_markdown(&app.page.blocks);
+        app.save_page_without_revision();
+        assert!(!app.dirty);
+        assert!(app.revision_pending);
+
+        app.open_page(b);
+        assert_eq!(app.current, Some(b));
+        assert!(!app.dirty);
+        assert!(!app.revision_pending);
+        let revs_a = app.store.as_ref().unwrap().revisions(a).unwrap();
+        assert_eq!(revs_a.len(), 4);
+        assert_eq!(revs_a[3].content, expected_v4);
+
+        app.now += 120.0;
+        app.maybe_record_idle_revision();
+        app.save_now();
+        assert!(app.store.as_ref().unwrap().revisions(b).unwrap().is_empty());
 
         drop(app);
         let _ = std::fs::remove_file(db_path);
