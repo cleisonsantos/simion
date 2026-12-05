@@ -681,7 +681,7 @@ fn page_row(
     let favorite = meta.favorite;
     let title = meta.display_title().to_owned();
     response.context_menu(|ui| {
-        ui.set_min_width(200.0);
+        ui.set_min_width(220.0);
         if ui.button("Nova subpágina").clicked() {
             actions.push(Action::NewPage { parent: Some(id) });
         }
@@ -712,6 +712,15 @@ fn page_row(
         if ui.button("Copiar Markdown").clicked() {
             actions.push(Action::CopyMarkdown(id));
         }
+        if ui
+            .add(egui::Button::new("Ver Markdown").shortcut_text("Ctrl ⇧ M"))
+            .clicked()
+        {
+            push_page_overlay_action(actions, id, current, Action::OpenMarkdown);
+        }
+        if ui.button("Histórico da nota").clicked() {
+            push_page_overlay_action(actions, id, current, Action::OpenHistory);
+        }
         ui.separator();
         if ui
             .button(egui::RichText::new("Excluir").color(p.danger))
@@ -721,6 +730,18 @@ fn page_row(
         }
         let _ = &title;
     });
+}
+
+fn push_page_overlay_action(
+    actions: &mut Vec<Action>,
+    id: PageId,
+    current: Option<PageId>,
+    action: Action,
+) {
+    if id != current.unwrap_or(0) {
+        actions.push(Action::SelectPage(id));
+    }
+    actions.push(action);
 }
 
 fn row_under_pointer(rows: &[PageRowHit], pos: Pos2) -> Option<(PageRowHit, DropTarget)> {
@@ -825,4 +846,37 @@ fn sibling_index(
         .get(&parent)?
         .iter()
         .position(|sibling| *sibling == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_menu_overlay_action_selects_other_page_first() {
+        let mut actions = Vec::new();
+        push_page_overlay_action(&mut actions, 42, Some(7), Action::OpenMarkdown);
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(actions[0], Action::SelectPage(42)));
+        assert!(matches!(actions[1], Action::OpenMarkdown));
+
+        let mut actions = Vec::new();
+        push_page_overlay_action(&mut actions, 42, None, Action::OpenHistory);
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(actions[0], Action::SelectPage(42)));
+        assert!(matches!(actions[1], Action::OpenHistory));
+    }
+
+    #[test]
+    fn context_menu_overlay_action_skips_select_for_current_page() {
+        let mut actions = Vec::new();
+        push_page_overlay_action(&mut actions, 42, Some(42), Action::OpenMarkdown);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(actions[0], Action::OpenMarkdown));
+
+        let mut actions = Vec::new();
+        push_page_overlay_action(&mut actions, 42, Some(42), Action::OpenHistory);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(actions[0], Action::OpenHistory));
+    }
 }
