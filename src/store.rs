@@ -265,9 +265,10 @@ impl Store {
     pub fn open_default() -> Result<Self> {
         let path = data_dir().join("simion.db");
         let mut store = Self::open(&path)?;
-        // GC so no boot: aqui nenhum snapshot de undo esta vivo. No save,
-        // Ctrl+Z depois de apagar um bloco de imagem devolveria um id de asset
-        // ja apagado. Falha no GC nao pode impedir o app de abrir.
+        // GC so no boot: aqui nenhum snapshot de undo esta vivo, e revisoes
+        // persistidas tambem protegem seus assets. No save, Ctrl+Z depois de
+        // apagar um bloco de imagem devolveria um id de asset ja apagado.
+        // Falha no GC nao pode impedir o app de abrir.
         if let Err(err) = store.gc_orphan_assets() {
             eprintln!("simion: falha ao limpar assets orfaos: {err:#}");
         }
@@ -846,19 +847,32 @@ impl Store {
         Ok((copied == 1).then(|| self.conn.last_insert_rowid() as u64))
     }
 
-    /// Apaga os assets que nenhum bloco `image` (de qualquer pagina)
-    /// referencia. O id e lido com `parse::<u64>()`, igual ao editor, para que
-    /// texto vazio ou nao numerico nunca proteja um asset. Retorna quantos
-    /// foram apagados. So deve rodar no boot (ver `open_default`).
+    /// Apaga os assets que nenhum bloco `image` atual nem revisao persistida
+    /// (de qualquer pagina) referencia. Nos blocos, o id e lido com
+    /// `parse::<u64>()`, igual ao editor, para que texto vazio ou nao numerico
+    /// nunca proteja um asset; nas revisoes (`revisions.blocks_json`), cada
+    /// ocorrencia de `simion-asset:<id>` tambem protege o asset. Retorna
+    /// quantos foram apagados. So deve rodar no boot (ver `open_default`).
     pub fn gc_orphan_assets(&mut self) -> Result<usize> {
         let tx = self.conn.transaction()?;
         let referenced: HashSet<u64> = {
-            let mut stmt = tx.prepare("SELECT text FROM blocks WHERE kind = 'image'")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             let mut ids = HashSet::new();
-            for text in rows {
-                if let Ok(id) = text?.parse::<u64>() {
-                    ids.insert(id);
+            {
+                let mut stmt = tx.prepare("SELECT text FROM blocks WHERE kind = 'image'")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                for text in rows {
+                    if let Ok(id) = text?.parse::<u64>() {
+                        ids.insert(id);
+                    }
+                }
+            }
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT blocks_json FROM revisions WHERE blocks_json LIKE '%simion-asset:%'",
+                )?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                for content in rows {
+                    collect_revision_asset_ids(&content?, &mut ids);
                 }
             }
             ids
@@ -900,6 +914,21 @@ impl Store {
             out.push(row?);
         }
         Ok(out)
+    }
+}
+
+fn collect_revision_asset_ids(content: &str, out: &mut HashSet<u64>) {
+    const PREFIX: &str = "simion-asset:";
+    let mut rest = content;
+    while let Some(pos) = rest.find(PREFIX) {
+        rest = &rest[pos + PREFIX.len()..];
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            if let Ok(id) = rest[..digits_len].parse::<u64>() {
+                out.insert(id);
+            }
+            rest = &rest[digits_len..];
+        }
     }
 }
 
@@ -1886,6 +1915,106 @@ mod tests {
         drop(blank);
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(blank_path);
+    }
+
+    #[test]
+    fn gc_keeps_assets_referenced_only_by_revisions() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let meta = store.create_page(None, "Com revisao", "", now).unwrap();
+        let rev_asset = store
+            .insert_asset(meta.id, "image/png", &[10, 20], 1, 1)
+            .unwrap();
+        let page = Page {
+            meta: meta.clone(),
+            blocks: vec![Block::with_text(
+                1,
+                BlockKind::Paragraph,
+                "sem imagem atual",
+            )],
+        };
+        let rev_md = format!("![imagem](simion-asset:{rev_asset})\n");
+        assert!(
+            store
+                .save_page_with_revision(&page, Some(&rev_md), 1_000)
+                .unwrap()
+        );
+
+        assert_eq!(store.gc_orphan_assets().unwrap(), 0);
+        assert!(store.asset(rev_asset).unwrap().is_some());
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn gc_removes_asset_after_revision_is_gone() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let meta = store.create_page(None, "Revisao apagada", "", now).unwrap();
+        let rev_asset = store
+            .insert_asset(meta.id, "image/png", &[30, 40], 1, 1)
+            .unwrap();
+        let rev_md = format!("![imagem](simion-asset:{rev_asset})\n");
+        assert!(store.record_revision(meta.id, &rev_md, 1_000).unwrap());
+
+        assert_eq!(store.gc_orphan_assets().unwrap(), 0);
+        assert!(store.asset(rev_asset).unwrap().is_some());
+
+        store
+            .conn
+            .execute("DELETE FROM revisions WHERE page_id = ?1", params![meta.id])
+            .unwrap();
+
+        assert_eq!(store.gc_orphan_assets().unwrap(), 1);
+        assert!(store.asset(rev_asset).unwrap().is_none());
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn gc_keeps_multiple_assets_in_same_revision_and_removes_unreferenced() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let meta = store
+            .create_page(None, "Multiplas imagens", "", now)
+            .unwrap();
+        let current_and_rev = store
+            .insert_asset(meta.id, "image/png", &[1], 1, 1)
+            .unwrap();
+        let only_in_rev = store
+            .insert_asset(meta.id, "image/png", &[2], 1, 1)
+            .unwrap();
+        let orphan = store
+            .insert_asset(meta.id, "image/png", &[3], 1, 1)
+            .unwrap();
+
+        let page = Page {
+            meta: meta.clone(),
+            blocks: vec![Block::with_text(
+                1,
+                BlockKind::Image,
+                current_and_rev.to_string(),
+            )],
+        };
+        let rev_md = format!(
+            "![imagem](simion-asset:{current_and_rev})\n![imagem](simion-asset:{only_in_rev})\nsimion-asset:abc\nsimion-asset:\n"
+        );
+        assert!(
+            store
+                .save_page_with_revision(&page, Some(&rev_md), 1_000)
+                .unwrap()
+        );
+
+        assert_eq!(store.gc_orphan_assets().unwrap(), 1);
+        assert!(store.asset(current_and_rev).unwrap().is_some());
+        assert!(store.asset(only_in_rev).unwrap().is_some());
+        assert!(store.asset(orphan).unwrap().is_none());
+        assert_eq!(store.gc_orphan_assets().unwrap(), 0);
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
