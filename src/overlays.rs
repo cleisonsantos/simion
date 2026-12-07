@@ -934,6 +934,7 @@ impl App {
                         &[
                             ("Ctrl Z", "Desfazer"),
                             ("Ctrl ⇧ Z", "Refazer"),
+                            ("Ctrl Y", "Refazer"),
                             ("Ctrl B", "Negrito"),
                             ("Ctrl I", "Itálico"),
                             ("Ctrl E", "Código inline"),
@@ -947,6 +948,7 @@ impl App {
                             ("⇧ Enter", "Quebra de linha dentro do bloco"),
                             ("Home / End", "Início/fim da linha"),
                             ("Ctrl Home / End", "Início/fim da nota"),
+                            ("Ctrl ⇧ Home / End", "Selecionar até o início/fim da nota"),
                             ("Esc", "Sair da seleção de blocos"),
                         ],
                         &p,
