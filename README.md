@@ -95,22 +95,46 @@ simion --update         # baixa e aplica a atualização, se houver
 - **Colar Markdown** de qualquer lugar: um documento inteiro vira títulos, listas,
   tarefas, citações, código e divisores. Também dá para importar arquivos `.md`
   arrastando para a janela.
+- **Imagens**: cole uma imagem do clipboard com `Ctrl+V` ou arraste um arquivo
+  PNG/JPEG/GIF/WebP para a janela — o bloco de imagem é criado na hora. O menu do
+  bloco tem **Copiar imagem (PNG)**, **Substituir imagem** e **Abrir em tamanho real**.
 - **Menu `/`** com busca por comandos (aceita `h1`, `todo`, `código`…), navegação por
   teclado e prévia da sintaxe.
 - **Menu de bloco**: transformar, duplicar, copiar, mover e excluir, pelo botão `⋮⋮`
   que aparece na margem esquerda. O botão `+` insere um bloco logo abaixo.
+- **Seleção de vários blocos**: `Shift+↑/↓` seleciona blocos; `Ctrl+A` seleciona o
+  bloco e, de novo, a nota inteira; arrastar seleciona texto entre blocos e `Esc` sai
+  da seleção. `Ctrl+Shift+↑/↓` move o bloco mantendo o foco, `Ctrl+D` duplica e
+  `Ctrl+Home/End` vai ao início/fim da nota.
 - **Páginas hierárquicas** na barra lateral, com favoritos, ícone/emoji, renomear,
-  duplicar, excluir (com confirmação), exportar e copiar Markdown.
+  duplicar, excluir (com confirmação), exportar e copiar Markdown. Reordene e aninhe
+  arrastando; pelo teclado, `Alt+↑/↓` move entre irmãs, `Alt+Shift+↑` aninha sob a
+  irmã anterior e `Alt+Shift+↓` sobe para o nível do pai.
+- **Datas de edição** no cabeçalho da nota, alternando entre tempo relativo e
+  data/hora com um clique. A barra lateral pode ser ordenada por editadas recentemente.
 - **Busca local** (`Ctrl+K`) em títulos e conteúdo, com trechos destacados e
-  **insensível a acentos** (`citacao` encontra `citação`).
+  **insensível a acentos** (`citacao` encontra `citação`). `Alt+R` liga expressão
+  regular, `Alt+C` diferencia maiúsculas/minúsculas e `Alt+W` busca palavra inteira;
+  as opções ficam salvas e o resultado abre no trecho encontrado.
+- **Verificação ortográfica**: motor Hunspell em Rust puro com dicionário **pt-BR**
+  embutido. Os erros ficam sublinhados, o clique direito mostra sugestões e permite
+  adicionar a palavra ao dicionário; dá para ligar/desligar nas Configurações.
+- **Histórico de versões** por nota: as alterações são registradas em versões (até
+  100) e, após 60 s sem editar, uma revisão automática é gravada. A tela mostra lista,
+  prévia, diff contra a versão atual e **Restaurar versão**.
 - **Desfazer/refazer** com agrupamento de digitação (um `Ctrl+Z` desfaz uma rajada,
   não uma letra por vez).
 - **Salvamento automático** (600 ms de inatividade), ao trocar de página, ao fechar e
   ao mudar o ícone. Nada de botão “salvar”.
-- **Tema claro/escuro**, zoom, barra lateral redimensionável e status bar com contagem
-  de palavras, estado de salvamento e caminho do banco.
-- **Importação/exportação**: exporta `.md` para `~/Documentos/Simion/`, copia o
-  Markdown da página e importa `.md` por arrastar-e-soltar.
+- **Status bar e layout**: contagem de palavras, estado de salvamento e o caminho do
+  banco no tooltip; a barra lateral é redimensionável.
+- **Configurações** (`Ctrl+,`): tema claro/escuro, zoom, mostrar/ocultar barra lateral,
+  barra de formatação fixa, ortografia e checagem automática de atualizações. A seção
+  **Sobre** mostra versão, SO/arquitetura, datas da nota e o caminho do banco, com
+  **Copiar caminho** e **Abrir pasta**.
+- **Importação/exportação**: exporta `.md` para `~/Documentos/Simion/` e importa `.md`
+  por arrastar-e-soltar. Copiar a página ou um trecho selecionado coloca HTML + Markdown
+  no clipboard, então o conteúdo cola formatado em outros apps.
 - **Tudo local**: um único binário, um único arquivo de dados. A única exceção é a
   checagem opcional de atualizações, que só faz `GET` no GitHub Releases.
 
@@ -118,30 +142,79 @@ simion --update         # baixa e aplica a atualização, se houver
 
 ## Atalhos
 
+A lista abaixo inclui todos os atalhos do app em `Ctrl+/`, mais alguns extras de
+edição; na barra lateral, `Alt+↑/↓` move páginas, no editor move blocos.
+
+**Essencial**
+
 | Atalho | Ação |
 | --- | --- |
 | `Ctrl+K` | Buscar em todas as páginas |
-| `Ctrl+N` | Nova subpágina da página atual |
+| `Alt+R` | Busca: expressão regular |
+| `Alt+C` | Busca: diferenciar maiúsculas/minúsculas |
+| `Alt+W` | Busca: palavra inteira |
+| `Ctrl+N` | Nova subpágina |
 | `Ctrl+S` | Salvar agora |
 | `Ctrl+\` | Mostrar/ocultar barra lateral |
 | `Ctrl+/` | Lista de atalhos |
-| `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Desfazer / refazer |
-| `Ctrl+B` / `Ctrl+I` / `Ctrl+E` | Negrito / itálico / código inline |
+| `Ctrl+,` | Configurações |
+
+**Edição**
+
+| Atalho | Ação |
+| --- | --- |
+| `Ctrl+Z` | Desfazer |
+| `Ctrl+Shift+Z` / `Ctrl+Y` | Refazer |
+| `Ctrl+B` | Negrito |
+| `Ctrl+I` | Itálico |
+| `Ctrl+E` | Código inline |
 | `Ctrl+Shift+S` | Riscado |
-| `Ctrl+Shift+K` | Inserir link (`[texto](url)`) |
-| `Ctrl+Shift+V` | Colar sem formatar (texto puro, sem converter Markdown) |
+| `Ctrl+Shift+K` | Inserir link |
+| `Ctrl+V` | Colar texto, Markdown ou imagem |
+| `Ctrl+Shift+V` | Colar sem formatar |
+| `Ctrl+A` | Selecionar o bloco; de novo, a nota inteira |
+| `Ctrl+D` | Duplicar bloco |
+| `Ctrl+Shift+↑/↓` | Mover bloco mantendo o foco |
+| `Shift+Enter` | Quebra de linha dentro do bloco |
+| `Home` / `End` | Início/fim da linha |
+| `Ctrl+Home` / `Ctrl+End` | Início/fim da nota |
+| `Esc` | Sair da seleção de blocos |
+
+**Blocos**
+
+| Atalho | Ação |
+| --- | --- |
+| `/` | Menu de comandos |
+| Botão direito | Menu do bloco |
+| `Shift+↑/↓` | Selecionar blocos |
+| Arrastar | Selecionar texto entre blocos |
+| `Tab` | Aumentar recuo (indenta dentro do código) |
+| `Shift+Tab` | Diminuir recuo |
+| `Alt+↑/↓` | Mover bloco |
 | `Ctrl+Alt+1/2/3` | Transformar em título 1/2/3 |
 | `Ctrl+Alt+0` | Voltar a texto |
-| `Tab` / `Shift+Tab` | Aumentar / diminuir recuo |
-| `Alt+↑` / `Alt+↓` | Mover bloco |
 | `Enter` | Dividir o bloco |
-| `Shift+Enter` | Quebra de linha dentro do bloco |
 | `Backspace` no início | Juntar com o bloco anterior / dedent |
 | `Delete` no fim | Juntar o próximo bloco |
-| `↑` / `↓` nas bordas | Navegar entre blocos |
-| `/` no início de um bloco | Menu de comandos |
+
+**Páginas**
+
+| Atalho | Ação |
+| --- | --- |
+| `Alt+↑/↓` | Mover entre irmãs |
+| `Alt+Shift+↑` | Aninhar sob a irmã anterior |
+| `Alt+Shift+↓` | Mover para o nível do pai |
+
+**Navegação**
+
+| Atalho | Ação |
+| --- | --- |
+| `←/→` | Entre blocos nas pontas do texto |
+| `↑/↓` | Linhas visuais e blocos |
+| `PgUp` / `PgDn` | Rolar a página |
 | `Ctrl+Shift+M` | Ver o Markdown da página |
-| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom |
+| `Ctrl+=` / `Ctrl+-` | Aumentar / diminuir o zoom |
+| `Ctrl+0` | Zoom padrão |
 
 ## Rodando
 
@@ -216,6 +289,12 @@ src/
   icon.rs       Ícone da janela gerado em runtime
   theme.rs      Paleta, tipografia e estilo do egui
   model.rs      Páginas, blocos e tipos
+  images.rs     Codificação e decodificação das imagens coladas e arrastadas
+  spell.rs      Verificação ortográfica offline (Hunspell com pt-BR embutido)
+  syntax.rs     Linguagens e coloração de sintaxe dos blocos de código
+  text.rs       Datas, plurais, bytes e diff de linhas do histórico
+  updater.rs    Checagem, download e instalação de atualizações
+  emoji_data.rs Catálogo de emojis com busca, categorias e recentes
 packaging/      .desktop, nfpm (deb/rpm), AppImage, DMG e instalador portátil
 .github/        workflow de build e release para Linux, Windows e macOS
 build.rs        ícone e metadados do .exe no Windows
@@ -236,7 +315,7 @@ Decisões que valem a pena conhecer:
   snapshots forçados em operações estruturais.
 - **Sem nuvem**: as anotações nunca saem do computador; o único acesso de rede é o
   updater opcional que consulta o GitHub Releases.
-- **Binário enxuto**: cerca de 16 MB no release, sem Electron, sem webview e sem
+- **Binário enxuto**: cerca de 25 MB no release, sem Electron, sem webview e sem
   runtime JavaScript.
 
 ### Testes
@@ -246,8 +325,9 @@ cargo test
 ```
 
 A suíte cobre o parser inline (inclusive marcadores aninhados e links), ida-e-volta
-Markdown ⇄ blocos, atalhos, conversão char/byte, CRUD do SQLite, exclusão em cascata
-e busca sem acentos.
+Markdown ⇄ blocos, atalhos, conversão char/byte, CRUD do SQLite, exclusão em cascata,
+busca sem acentos, verificação ortográfica, imagens e histórico de versões. São mais
+de 270 testes.
 
 O binário de release também foi aberto com o **MCP do REA** (ferramenta de engenharia
 reversa), que o identificou como `format=elf`, `kind=executable`, `architecture=x86_64`
@@ -271,15 +351,18 @@ documentado na seção de downloads.
 
 ## Limitações conhecidas
 
-O objetivo é ser um caderno local excelente, não uma cópia 1:1 do Notion. Ainda não há:
+O objetivo é ser um caderno local excelente, não uma cópia 1:1 do Notion. Limitações
+atuais:
 
-- imagens, tabelas, blocos toggle, embeds ou bancos de dados;
-- colaboração, comentários, histórico de versões ou sincronização;
-- seleção de vários blocos ao mesmo tempo;
-- reordenação de páginas arrastando na barra lateral;
+- sem tabelas, blocos toggle, embeds ou bancos de dados;
+- sem colaboração, comentários ou sincronização;
+- sem lixeira: excluir uma página é definitivo (com confirmação);
+- o histórico é por nota e limitado às 100 versões mais recentes; não há histórico
+  global do caderno;
+- verificação ortográfica só em português do Brasil (dicionário embutido);
 - duplicar uma página copia só o conteúdo dela, não as subpáginas;
-- ícones de página monocromáticos (usa a fonte de emoji embutida no egui);
-- página “lixo” separada: excluir é definitivo (com confirmação).
+- ícones de página usam a fonte de emoji embutida (sem ícones monocromáticos);
+- exportação só em Markdown (sem PDF, DOCX ou HTML).
 
 Essas escolhas mantêm o app pequeno e o código auditável.
 
