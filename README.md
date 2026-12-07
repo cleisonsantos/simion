@@ -164,7 +164,8 @@ edição; na barra lateral, `Alt+↑/↓` move páginas, no editor move blocos.
 | Atalho | Ação |
 | --- | --- |
 | `Ctrl+Z` | Desfazer |
-| `Ctrl+Shift+Z` / `Ctrl+Y` | Refazer |
+| `Ctrl+Shift+Z` | Refazer |
+| `Ctrl+Y` | Refazer |
 | `Ctrl+B` | Negrito |
 | `Ctrl+I` | Itálico |
 | `Ctrl+E` | Código inline |
@@ -178,6 +179,7 @@ edição; na barra lateral, `Alt+↑/↓` move páginas, no editor move blocos.
 | `Shift+Enter` | Quebra de linha dentro do bloco |
 | `Home` / `End` | Início/fim da linha |
 | `Ctrl+Home` / `Ctrl+End` | Início/fim da nota |
+| `Ctrl+Shift+Home/End` | Selecionar até o início/fim da nota |
 | `Esc` | Sair da seleção de blocos |
 
 **Blocos**
