@@ -687,6 +687,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
         self.search_with(query, SearchOptions::default(), limit)
     }
