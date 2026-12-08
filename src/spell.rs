@@ -704,10 +704,8 @@ impl Dictionary {
             if within_edits(&original, &chars, 2) && offer(candidate) {
                 return candidates;
             }
-            if within_edits(&original, &chars, 1) {
-                if seen_seeds.insert(candidate.clone()) {
-                    seeds.push(candidate.clone());
-                }
+            if within_edits(&original, &chars, 1) && seen_seeds.insert(candidate.clone()) {
+                seeds.push(candidate.clone());
             }
         }
 

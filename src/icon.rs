@@ -50,7 +50,7 @@ fn decode_png(bytes: &[u8]) -> Result<IconData, String> {
 fn fallback_icon() -> IconData {
     const SIZE: u32 = 64;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.copy_from_slice(&[0x0A, 0x5C, 0x4A, 0xFF]);
     }
     IconData {

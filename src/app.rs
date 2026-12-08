@@ -1050,10 +1050,8 @@ impl App {
 
     fn after_page_move(&mut self, id: PageId, before: Option<PageSpot>, remember: bool) {
         self.reload_pages();
-        if remember {
-            if let Some(before) = before {
-                self.record_page_move(id, before);
-            }
+        if remember && let Some(before) = before {
+            self.record_page_move(id, before);
         }
         if let Some(parent) = self.meta_of(id).and_then(|meta| meta.parent) {
             self.expand_page(parent);
@@ -2960,10 +2958,11 @@ impl App {
         let mut pasted: Option<String> = None;
         ctx.input(|input| {
             for event in &input.events {
-                if let egui::Event::Paste(text) = event {
-                    if !input.modifiers.shift && should_parse_paste(text) {
-                        pasted = Some(text.clone());
-                    }
+                if let egui::Event::Paste(text) = event
+                    && !input.modifiers.shift
+                    && should_parse_paste(text)
+                {
+                    pasted = Some(text.clone());
                 }
             }
         });
@@ -3061,9 +3060,7 @@ impl App {
 
         self.begin_change();
         let asset = {
-            let Some(store) = self.store.as_ref() else {
-                return None;
-            };
+            let store = self.store.as_ref()?;
             store.insert_asset(page_id, mime, &bytes, width, height)
         };
         let asset_id = match asset {
@@ -5375,8 +5372,8 @@ mod tests {
 
         app.page.blocks = vec![
             Block::with_text(app.ids.next(), BlockKind::Paragraph, "Com imagem"),
-            Block::with_text(app.ids.next(), BlockKind::Image, &valid_asset.to_string()),
-            Block::with_text(app.ids.next(), BlockKind::Image, &missing_asset.to_string()),
+            Block::with_text(app.ids.next(), BlockKind::Image, valid_asset.to_string()),
+            Block::with_text(app.ids.next(), BlockKind::Image, missing_asset.to_string()),
         ];
         app.dirty = true;
         app.save_now();

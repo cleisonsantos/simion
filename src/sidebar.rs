@@ -185,15 +185,13 @@ impl App {
             })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                if dragging {
-                    if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-                        let viewport = ui.clip_rect();
-                        if viewport.contains(pos) {
-                            if pos.y < viewport.top() + 24.0 {
-                                ui.scroll_with_delta(vec2(0.0, -10.0));
-                            } else if pos.y > viewport.bottom() - 24.0 {
-                                ui.scroll_with_delta(vec2(0.0, 10.0));
-                            }
+                if dragging && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                    let viewport = ui.clip_rect();
+                    if viewport.contains(pos) {
+                        if pos.y < viewport.top() + 24.0 {
+                            ui.scroll_with_delta(vec2(0.0, -10.0));
+                        } else if pos.y > viewport.bottom() - 24.0 {
+                            ui.scroll_with_delta(vec2(0.0, 10.0));
                         }
                     }
                 }
@@ -242,10 +240,10 @@ impl App {
                         &mut budget,
                     );
                 }
-                if let Some(target) = scroll_target {
-                    if let Some(row) = rows.iter().find(|row| row.id == target) {
-                        ui.scroll_to_rect(row.rect, Some(Align::Center));
-                    }
+                if let Some(target) = scroll_target
+                    && let Some(row) = rows.iter().find(|row| row.id == target)
+                {
+                    ui.scroll_to_rect(row.rect, Some(Align::Center));
                 }
                 ui.add_space(4.0);
             });
@@ -270,28 +268,27 @@ impl App {
                 if let Some((row, target)) = hit {
                     draw_drop_indicator(ui.painter(), &row, target.zone, &p);
                 }
-                if let Some(pos) = pointer {
-                    if let Some(meta) = by_id.get(&id) {
-                        draw_drag_ghost(ui, pos, meta.display_title(), &p);
-                    }
+                if let Some(pos) = pointer
+                    && let Some(meta) = by_id.get(&id)
+                {
+                    draw_drag_ghost(ui, pos, meta.display_title(), &p);
                 }
             }
 
             if released {
                 if let Some((row, target)) = hit {
-                    if target.id != id {
-                        if let Some((parent, index)) =
+                    if target.id != id
+                        && let Some((parent, index)) =
                             drop_position(id, &row, target.zone, &by_id, &children)
-                        {
-                            let old_parent = by_id.get(&id).and_then(|meta| meta.parent);
-                            let old_index = sibling_index(&children, old_parent, id);
-                            if old_parent != parent || old_index != Some(index) {
-                                actions.push(Action::MovePage { id, parent, index });
-                            }
+                    {
+                        let old_parent = by_id.get(&id).and_then(|meta| meta.parent);
+                        let old_index = sibling_index(&children, old_parent, id);
+                        if old_parent != parent || old_index != Some(index) {
+                            actions.push(Action::MovePage { id, parent, index });
                         }
                     }
                 } else if let Some(pos) = pointer {
-                    let below_last = rows.last().map_or(true, |row| pos.y >= row.rect.bottom());
+                    let below_last = rows.last().is_none_or(|row| pos.y >= row.rect.bottom());
                     if list_rect.contains(pos) && below_last {
                         let new_parent: Option<PageId> = None;
                         let mut roots = children.get(&new_parent).cloned().unwrap_or_default();
@@ -624,7 +621,7 @@ fn page_row(
         pos2(rect.left() + x, rect.top()),
         pos2(rect.right() - 26.0, rect.bottom()),
     );
-    let color = if active { p.text } else { p.text };
+    let color = p.text;
     let galley = ui.fonts_mut(|fonts| {
         fonts.layout_no_wrap(
             title.to_owned(),
