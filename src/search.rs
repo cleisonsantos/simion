@@ -35,7 +35,7 @@ impl App {
     pub fn search_recent(&mut self) {
         self.search.error = None;
         let mut pages = self.pages.clone();
-        pages.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        pages.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         self.search.results = pages
             .into_iter()
             .take(8)
@@ -122,10 +122,10 @@ impl App {
             self.search.selected = self.search.selected.saturating_sub(1);
             self.search.scroll_selected = true;
         }
-        if self.consume_pub(ctx, egui::Key::Enter, egui::Modifiers::NONE) {
-            if let Some(hit) = self.search.results.get(self.search.selected).cloned() {
-                self.search.pending_open = Some(hit);
-            }
+        if self.consume_pub(ctx, egui::Key::Enter, egui::Modifiers::NONE)
+            && let Some(hit) = self.search.results.get(self.search.selected).cloned()
+        {
+            self.search.pending_open = Some(hit);
         }
     }
 
@@ -140,7 +140,7 @@ impl App {
             return actions;
         }
         let p = self.palette;
-        let width = (ctx.content_rect().width() - 48.0).min(640.0).max(320.0);
+        let width = (ctx.content_rect().width() - 48.0).clamp(320.0, 640.0);
         let results = self.search.results.clone();
         let selected = self.search.selected;
         let scroll_selected = self.search.scroll_selected;
@@ -315,6 +315,165 @@ impl App {
 
         actions
     }
+}
+
+fn result_row(
+    ui: &mut Ui,
+    hit: &SearchHit,
+    selected: bool,
+    query: &str,
+    p: &Palette,
+    width: f32,
+) -> (Rect, egui::Response) {
+    let height = if hit.snippet.is_empty() { 38.0 } else { 54.0 };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let fill = if selected {
+        p.accent_soft
+    } else if response.hovered() {
+        p.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 8, fill);
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let icon_center = pos2(rect.left() + 20.0, rect.top() + 19.0);
+    if hit.icon.trim().is_empty() {
+        icons::file(
+            ui.painter(),
+            Rect::from_center_size(icon_center, vec2(17.0, 17.0)),
+            p.muted,
+            1.3,
+        );
+    } else {
+        ui.painter().text(
+            icon_center,
+            Align2::CENTER_CENTER,
+            &hit.icon,
+            FontId::new(15.0, FontFamily::Proportional),
+            p.text,
+        );
+    }
+
+    let title = hit.title.trim();
+    let title = if title.is_empty() {
+        "Sem título"
+    } else {
+        title
+    };
+    let title_galley = ui.fonts_mut(|fonts| {
+        fonts.layout_no_wrap(
+            title.to_owned(),
+            FontId::new(13.5, family(FONT_SEMIBOLD)),
+            p.text,
+        )
+    });
+    let title_clip = ui.painter().with_clip_rect(Rect::from_min_max(
+        pos2(rect.left() + 38.0, rect.top()),
+        pos2(rect.right() - 8.0, rect.top() + 30.0),
+    ));
+    title_clip.galley(
+        pos2(rect.left() + 38.0, rect.top() + 9.0),
+        title_galley,
+        p.text,
+    );
+
+    if !hit.snippet.is_empty() {
+        let job = snippet_job(&hit.snippet, query, p, width - 46.0);
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let clip = ui.painter().with_clip_rect(Rect::from_min_max(
+            pos2(rect.left() + 38.0, rect.top() + 26.0),
+            pos2(rect.right() - 8.0, rect.bottom() - 2.0),
+        ));
+        clip.galley(pos2(rect.left() + 38.0, rect.top() + 27.0), galley, p.muted);
+    }
+
+    (rect, response)
+}
+
+fn match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    use crate::markdown;
+    use crate::store::fold;
+    let haystack = fold(text);
+    let needle = fold(query.trim());
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < haystack.len() {
+        let Some(position) = haystack[start..].find(&needle) else {
+            break;
+        };
+        let byte = start + position;
+        let char_start = haystack[..byte].chars().count();
+        let char_end = char_start + needle.chars().count();
+        let from = markdown::char_to_byte(text, char_start);
+        let to = markdown::char_to_byte(text, char_end);
+        out.push(from..to);
+        start = byte + needle.len();
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+fn snippet_job(snippet: &str, query: &str, p: &Palette, wrap: f32) -> LayoutJob {
+    let mut job = LayoutJob {
+        text: snippet.to_owned(),
+        ..Default::default()
+    };
+    job.wrap.max_width = wrap;
+    job.wrap.max_rows = 2;
+    job.break_on_newline = false;
+
+    let matches = match_ranges(snippet, query);
+    let _ = &matches;
+
+    let normal_format = || TextFormat {
+        font_id: FontId::new(12.0, family(FONT_BODY)),
+        color: p.muted,
+        ..Default::default()
+    };
+    let match_format = || TextFormat {
+        font_id: FontId::new(12.0, family(FONT_SEMIBOLD)),
+        color: p.accent_text,
+        ..Default::default()
+    };
+
+    let mut covered = 0usize;
+    let text_len = snippet.len();
+    for range in matches {
+        if range.start > covered {
+            job.sections.push(LayoutSection {
+                leading_space: 0.0,
+                byte_range: ByteIndex(covered)..ByteIndex(range.start),
+                format: normal_format(),
+            });
+        }
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: ByteIndex(range.start)..ByteIndex(range.end),
+            format: match_format(),
+        });
+        covered = range.end;
+        if covered >= text_len {
+            break;
+        }
+    }
+    if covered < text_len {
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: ByteIndex(covered)..ByteIndex(text_len),
+            format: normal_format(),
+        });
+    }
+    job
 }
 
 #[cfg(test)]
@@ -499,161 +658,4 @@ mod tests {
             }
         }
     }
-}
-
-fn result_row(
-    ui: &mut Ui,
-    hit: &SearchHit,
-    selected: bool,
-    query: &str,
-    p: &Palette,
-    width: f32,
-) -> (Rect, egui::Response) {
-    let height = if hit.snippet.is_empty() { 38.0 } else { 54.0 };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let fill = if selected {
-        p.accent_soft
-    } else if response.hovered() {
-        p.hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 8, fill);
-    }
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-
-    let icon_center = pos2(rect.left() + 20.0, rect.top() + 19.0);
-    if hit.icon.trim().is_empty() {
-        icons::file(
-            ui.painter(),
-            Rect::from_center_size(icon_center, vec2(17.0, 17.0)),
-            p.muted,
-            1.3,
-        );
-    } else {
-        ui.painter().text(
-            icon_center,
-            Align2::CENTER_CENTER,
-            &hit.icon,
-            FontId::new(15.0, FontFamily::Proportional),
-            p.text,
-        );
-    }
-
-    let title = hit.title.trim();
-    let title = if title.is_empty() {
-        "Sem título"
-    } else {
-        title
-    };
-    let title_galley = ui.fonts_mut(|fonts| {
-        fonts.layout_no_wrap(
-            title.to_owned(),
-            FontId::new(13.5, family(FONT_SEMIBOLD)),
-            p.text,
-        )
-    });
-    let title_clip = ui.painter().with_clip_rect(Rect::from_min_max(
-        pos2(rect.left() + 38.0, rect.top()),
-        pos2(rect.right() - 8.0, rect.top() + 30.0),
-    ));
-    title_clip.galley(
-        pos2(rect.left() + 38.0, rect.top() + 9.0),
-        title_galley,
-        p.text,
-    );
-
-    if !hit.snippet.is_empty() {
-        let job = snippet_job(&hit.snippet, query, p, width - 46.0);
-        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-        let clip = ui.painter().with_clip_rect(Rect::from_min_max(
-            pos2(rect.left() + 38.0, rect.top() + 26.0),
-            pos2(rect.right() - 8.0, rect.bottom() - 2.0),
-        ));
-        clip.galley(pos2(rect.left() + 38.0, rect.top() + 27.0), galley, p.muted);
-    }
-
-    (rect, response)
-}
-
-fn match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
-    use crate::markdown;
-    use crate::store::fold;
-    let haystack = fold(text);
-    let needle = fold(query.trim());
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut start = 0;
-    while start < haystack.len() {
-        let Some(position) = haystack[start..].find(&needle) else {
-            break;
-        };
-        let byte = start + position;
-        let char_start = haystack[..byte].chars().count();
-        let char_end = char_start + needle.chars().count();
-        let from = markdown::char_to_byte(text, char_start);
-        let to = markdown::char_to_byte(text, char_end);
-        out.push(from..to);
-        start = byte + needle.len();
-        if out.len() >= 8 {
-            break;
-        }
-    }
-    out
-}
-
-fn snippet_job(snippet: &str, query: &str, p: &Palette, wrap: f32) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    job.text = snippet.to_owned();
-    job.wrap.max_width = wrap;
-    job.wrap.max_rows = 2;
-    job.break_on_newline = false;
-
-    let matches = match_ranges(snippet, query);
-    let _ = &matches;
-
-    let normal_format = || TextFormat {
-        font_id: FontId::new(12.0, family(FONT_BODY)),
-        color: p.muted,
-        ..Default::default()
-    };
-    let match_format = || TextFormat {
-        font_id: FontId::new(12.0, family(FONT_SEMIBOLD)),
-        color: p.accent_text,
-        ..Default::default()
-    };
-
-    let mut covered = 0usize;
-    let text_len = snippet.len();
-    for range in matches {
-        if range.start > covered {
-            job.sections.push(LayoutSection {
-                leading_space: 0.0,
-                byte_range: ByteIndex(covered)..ByteIndex(range.start),
-                format: normal_format(),
-            });
-        }
-        job.sections.push(LayoutSection {
-            leading_space: 0.0,
-            byte_range: ByteIndex(range.start)..ByteIndex(range.end),
-            format: match_format(),
-        });
-        covered = range.end;
-        if covered >= text_len {
-            break;
-        }
-    }
-    if covered < text_len {
-        job.sections.push(LayoutSection {
-            leading_space: 0.0,
-            byte_range: ByteIndex(covered)..ByteIndex(text_len),
-            format: normal_format(),
-        });
-    }
-    job
 }

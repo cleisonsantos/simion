@@ -244,13 +244,13 @@ pub fn asset_for(assets: &[Asset], platform: Platform) -> Option<&Asset> {
     // Linux: prefere o asset da arquitetura atual quando o release traz mais
     // de uma; sem correspondência, cai no primeiro com a extensão.
     let tokens = arch_tokens();
-    if !tokens.is_empty() {
-        if let Some(asset) = matching.iter().copied().find(|asset| {
+    if !tokens.is_empty()
+        && let Some(asset) = matching.iter().copied().find(|asset| {
             let name = asset.name.to_ascii_lowercase();
             tokens.iter().any(|token| name.contains(token))
-        }) {
-            return Some(asset);
-        }
+        })
+    {
+        return Some(asset);
     }
     matching.into_iter().next()
 }

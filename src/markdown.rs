@@ -103,63 +103,63 @@ fn parse_segment(
         if rest.starts_with('\\') {
             let mut chars = rest.chars();
             chars.next();
-            if let Some(next) = chars.next() {
-                if is_marker_char(next) {
-                    push_plain(out, run, i, style);
-                    push_piece(out, i..i + 1, style, true, usize::MAX, 0..0);
-                    i += 1;
-                    run = i;
-                    continue;
-                }
+            if let Some(next) = chars.next()
+                && is_marker_char(next)
+            {
+                push_plain(out, run, i, style);
+                push_piece(out, i..i + 1, style, true, usize::MAX, 0..0);
+                i += 1;
+                run = i;
+                continue;
             }
             i += 1;
             continue;
         }
 
         // `inline code`
-        if rest.starts_with('`') {
-            if let Some(rel) = text[i + 1..end].find('`') {
-                let close = i + 1 + rel;
-                if close > i + 1 {
-                    push_plain(out, run, i, style);
-                    *group += 1;
-                    let g = *group;
-                    let gr = i..close + 1;
-                    push_piece(out, i..i + 1, style, true, g, gr.clone());
-                    let code_style = InlineStyle {
-                        code: true,
-                        ..style
-                    };
-                    push_piece(out, i + 1..close, code_style, false, 0, 0..0);
-                    out.styles.push((i + 1..close, code_style));
-                    push_piece(out, close..close + 1, style, true, g, gr);
-                    i = close + 1;
-                    run = i;
-                    continue;
-                }
+        if rest.starts_with('`')
+            && let Some(rel) = text[i + 1..end].find('`')
+        {
+            let close = i + 1 + rel;
+            if close > i + 1 {
+                push_plain(out, run, i, style);
+                *group += 1;
+                let g = *group;
+                let gr = i..close + 1;
+                push_piece(out, i..i + 1, style, true, g, gr.clone());
+                let code_style = InlineStyle {
+                    code: true,
+                    ..style
+                };
+                push_piece(out, i + 1..close, code_style, false, 0, 0..0);
+                out.styles.push((i + 1..close, code_style));
+                push_piece(out, close..close + 1, style, true, g, gr);
+                i = close + 1;
+                run = i;
+                continue;
             }
         }
 
         // [text](url)
-        if rest.starts_with('[') {
-            if let Some((content_end, url_end, url)) = parse_link(text, i, end) {
-                push_plain(out, run, i, style);
-                *group += 1;
-                let g = *group;
-                let gr = i..url_end;
-                push_piece(out, i..i + 1, style, true, g, gr.clone());
-                let link_style = InlineStyle {
-                    link: true,
-                    ..style
-                };
-                parse_segment(text, i + 1, content_end, link_style, group, out);
-                out.styles.push((i + 1..content_end, link_style));
-                push_piece(out, content_end..url_end, style, true, g, gr);
-                out.links.push((i + 1..content_end, url));
-                i = url_end;
-                run = i;
-                continue;
-            }
+        if rest.starts_with('[')
+            && let Some((content_end, url_end, url)) = parse_link(text, i, end)
+        {
+            push_plain(out, run, i, style);
+            *group += 1;
+            let g = *group;
+            let gr = i..url_end;
+            push_piece(out, i..i + 1, style, true, g, gr.clone());
+            let link_style = InlineStyle {
+                link: true,
+                ..style
+            };
+            parse_segment(text, i + 1, content_end, link_style, group, out);
+            out.styles.push((i + 1..content_end, link_style));
+            push_piece(out, content_end..url_end, style, true, g, gr);
+            out.links.push((i + 1..content_end, url));
+            i = url_end;
+            run = i;
+            continue;
         }
 
         // Emphasis markers.
@@ -370,16 +370,15 @@ fn push_piece(
     if range.is_empty() {
         return;
     }
-    if let Some(last) = out.pieces.last_mut() {
-        if last.range.end == range.start
-            && last.style == style
-            && last.marker == marker
-            && last.group == group
-            && last.group_range == group_range
-        {
-            last.range.end = range.end;
-            return;
-        }
+    if let Some(last) = out.pieces.last_mut()
+        && last.range.end == range.start
+        && last.style == style
+        && last.marker == marker
+        && last.group == group
+        && last.group_range == group_range
+    {
+        last.range.end = range.end;
+        return;
     }
     out.pieces.push(InlinePiece {
         range,
@@ -628,13 +627,13 @@ fn parse_block_line(line: &str) -> Option<(BlockKind, String)> {
     if let Some(rest) = parse_numbered(content) {
         return Some((BlockKind::Numbered, rest));
     }
-    if content.starts_with('>') {
-        let inner = content[1..].trim_start();
-        if let Some(after) = inner.strip_prefix("[!") {
-            if let Some(close) = after.find(']') {
-                let text = after[close + 1..].trim_start().to_string();
-                return Some((BlockKind::Callout, text));
-            }
+    if let Some(rest) = content.strip_prefix('>') {
+        let inner = rest.trim_start();
+        if let Some(after) = inner.strip_prefix("[!")
+            && let Some(close) = after.find(']')
+        {
+            let text = after[close + 1..].trim_start().to_string();
+            return Some((BlockKind::Callout, text));
         }
         return Some((BlockKind::Quote, inner.to_string()));
     }
@@ -819,34 +818,35 @@ fn parse_blocks_inner(
         let text = content_trimmed.trim().to_string();
         i += 1;
 
-        if merge_paragraphs && !blank_before {
-            if let Some(last) = out.last_mut() {
-                if last.kind == BlockKind::Paragraph && last.indent == indent && !hard_break {
-                    if !text.is_empty() {
-                        if !last.text.is_empty() {
-                            last.text.push(' ');
-                        }
-                        last.text.push_str(&text);
-                    }
-                    while i < lines.len() {
-                        let (next_indent, next) = split_indent(lines[i]);
-                        let next_trimmed = next.trim_end();
-                        if next_trimmed.trim().is_empty()
-                            || next_indent != indent
-                            || (parse_simion_assets
-                                && parse_simion_image_line(next_trimmed).is_some())
-                            || parse_block_line(lines[i]).is_some()
-                            || lines[i].starts_with("```")
-                        {
-                            break;
-                        }
-                        last.text.push(' ');
-                        last.text.push_str(next_trimmed.trim());
-                        i += 1;
-                    }
-                    continue;
+        if merge_paragraphs
+            && !blank_before
+            && let Some(last) = out.last_mut()
+            && last.kind == BlockKind::Paragraph
+            && last.indent == indent
+            && !hard_break
+        {
+            if !text.is_empty() {
+                if !last.text.is_empty() {
+                    last.text.push(' ');
                 }
+                last.text.push_str(&text);
             }
+            while i < lines.len() {
+                let (next_indent, next) = split_indent(lines[i]);
+                let next_trimmed = next.trim_end();
+                if next_trimmed.trim().is_empty()
+                    || next_indent != indent
+                    || (parse_simion_assets && parse_simion_image_line(next_trimmed).is_some())
+                    || parse_block_line(lines[i]).is_some()
+                    || lines[i].starts_with("```")
+                {
+                    break;
+                }
+                last.text.push(' ');
+                last.text.push_str(next_trimmed.trim());
+                i += 1;
+            }
+            continue;
         }
 
         out.push(BlockDraft {
@@ -1203,12 +1203,10 @@ pub fn markdown_to_html(markdown: &str) -> String {
                     }
                 }
                 BlockKind::Quote | BlockKind::Callout => {
-                    if !after_blank {
-                        if let Some(HtmlBlock::Quote(qlines)) = blocks.last_mut() {
-                            qlines.push(text);
-                            i += 1;
-                            continue;
-                        }
+                    if !after_blank && let Some(HtmlBlock::Quote(qlines)) = blocks.last_mut() {
+                        qlines.push(text);
+                        i += 1;
+                        continue;
                     }
                     blocks.push(HtmlBlock::Quote(vec![text]));
                 }
@@ -1221,12 +1219,10 @@ pub fn markdown_to_html(markdown: &str) -> String {
         }
 
         let text = content_trimmed.to_string();
-        if !after_blank {
-            if let Some(HtmlBlock::Paragraph(plines)) = blocks.last_mut() {
-                plines.push(text);
-                i += 1;
-                continue;
-            }
+        if !after_blank && let Some(HtmlBlock::Paragraph(plines)) = blocks.last_mut() {
+            plines.push(text);
+            i += 1;
+            continue;
         }
         blocks.push(HtmlBlock::Paragraph(vec![text]));
         after_blank = false;
@@ -1496,7 +1492,7 @@ mod tests {
         let md = to_markdown(&blocks);
         let drafts = parse_blocks(&md, true);
         assert_eq!(drafts.len(), 6);
-        assert_eq!(drafts[3].checked, true);
+        assert!(drafts[3].checked);
         assert_eq!(drafts[4].kind, BlockKind::Code);
         assert!(drafts[4].text.contains("println"));
     }

@@ -203,10 +203,10 @@ impl App {
                                         index == selected,
                                         &p,
                                     );
-                                    if row.hovered() {
-                                        if let Some(slash) = self.slash.as_mut() {
-                                            slash.selected = index;
-                                        }
+                                    if row.hovered()
+                                        && let Some(slash) = self.slash.as_mut()
+                                    {
+                                        slash.selected = index;
                                     }
                                     if row.clicked() {
                                         clicked_kind = Some(*kind);

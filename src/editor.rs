@@ -1040,10 +1040,10 @@ impl App {
 
         if title != self.page.meta.title {
             self.page.meta.title = title;
-            if let Some(current) = self.current {
-                if let Some(meta) = self.pages.iter_mut().find(|page| page.id == current) {
-                    meta.title = self.page.meta.title.clone();
-                }
+            if let Some(current) = self.current
+                && let Some(meta) = self.pages.iter_mut().find(|page| page.id == current)
+            {
+                meta.title = self.page.meta.title.clone();
             }
             self.dirty = true;
             self.last_edit = self.now;
@@ -1233,12 +1233,11 @@ impl App {
             self.last_edit = self.now;
         }
 
-        if let Some(pending) = &self.pending {
-            if let Focus::Block(id) = pending.target {
-                if self.index_of(id).is_none() {
-                    self.pending = None;
-                }
-            }
+        if let Some(pending) = &self.pending
+            && let Focus::Block(id) = pending.target
+            && self.index_of(id).is_none()
+        {
+            self.pending = None;
         }
     }
 
@@ -1600,21 +1599,22 @@ impl App {
 
             // Ctrl/Cmd+click opens links.
             let command = ui.input(|input| input.modifiers.command || input.modifiers.ctrl);
-            if command && output.response.hovered() {
-                if let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) {
-                    let local = pointer - text_origin;
-                    let ccursor = output.galley.cursor_from_pos(local);
-                    let byte = markdown::char_to_byte(&new_text, ccursor.index.0);
-                    let layout = markdown::parse_inline(&new_text);
-                    if let Some((_, url)) = layout
-                        .links
-                        .iter()
-                        .find(|(range, _)| range.start <= byte && byte < range.end)
-                    {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        if output.response.clicked() {
-                            open_url(url);
-                        }
+            if command
+                && output.response.hovered()
+                && let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
+            {
+                let local = pointer - text_origin;
+                let ccursor = output.galley.cursor_from_pos(local);
+                let byte = markdown::char_to_byte(&new_text, ccursor.index.0);
+                let layout = markdown::parse_inline(&new_text);
+                if let Some((_, url)) = layout
+                    .links
+                    .iter()
+                    .find(|(range, _)| range.start <= byte && byte < range.end)
+                {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    if output.response.clicked() {
+                        open_url(url);
                     }
                 }
             }
@@ -3398,11 +3398,11 @@ impl App {
             let head = pos
                 .filter(|p| viewport.is_none_or(|v| v.y_range().contains(p.y)))
                 .and_then(|p| self.point_in_text(p, true));
-            if let Some((anchor, head)) = self.text_anchor.zip(head) {
-                if anchor != head || self.text_dragging {
-                    self.text_dragging = true;
-                    self.activate_span_pointer(ctx, TextSpan { anchor, head });
-                }
+            if let Some((anchor, head)) = self.text_anchor.zip(head)
+                && (anchor != head || self.text_dragging)
+            {
+                self.text_dragging = true;
+                self.activate_span_pointer(ctx, TextSpan { anchor, head });
             }
         }
         if self.text_dragging {
@@ -4166,8 +4166,10 @@ fn code_job(
 }
 
 fn plain_job(text: &str, font: FontId, color: Color32, wrap: f32, line_height: f32) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    job.text = text.to_owned();
+    let mut job = LayoutJob {
+        text: text.to_owned(),
+        ..Default::default()
+    };
     job.wrap.max_width = wrap;
     let mut format = TextFormat {
         font_id: font,
@@ -4186,6 +4188,7 @@ fn plain_job(text: &str, font: FontId, color: Color32, wrap: f32, line_height: f
     job
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inline_job(
     text: &str,
     layout: &InlineLayout,
@@ -4198,8 +4201,10 @@ fn inline_job(
     p: &Palette,
     wrap: f32,
 ) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    job.text = text.to_owned();
+    let mut job = LayoutJob {
+        text: text.to_owned(),
+        ..Default::default()
+    };
     job.wrap.max_width = wrap;
     job.break_on_newline = true;
     let line_height = base_size * line_factor;

@@ -291,10 +291,10 @@ pub fn highlight(text: &str, lang: &str, p: &Palette) -> Spans {
     (text, id, p.dark).hash(&mut hasher);
     let key = hasher.finish();
 
-    if let Ok(cache) = cache().lock() {
-        if let Some(spans) = cache.entries.get(&key) {
-            return spans.clone();
-        }
+    if let Ok(cache) = cache().lock()
+        && let Some(spans) = cache.entries.get(&key)
+    {
+        return spans.clone();
     }
     let spans = Arc::new(tokenize(text, id, p));
     if let Ok(mut cache) = cache().lock() {
