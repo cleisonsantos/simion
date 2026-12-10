@@ -220,7 +220,10 @@ impl App {
             egui::Popup::close_id(ctx, format_menu_id());
             ctx.data_mut(|d| d.insert_temp(format_bar_id(), state));
             return true;
-        } else if self.consume_pub(ctx, Key::Escape, Modifiers::NONE) {
+        } else if state.rect.is_some()
+            && !state.dismissed
+            && self.consume_pub(ctx, Key::Escape, Modifiers::NONE)
+        {
             state.dismissed = true;
             state.rect = None;
             ctx.data_mut(|d| d.insert_temp(format_bar_id(), state));
@@ -3444,7 +3447,7 @@ impl App {
         merged.text = format!("{prefix}{replacement}{suffix}");
         let caret = prefix.chars().count() + replacement.chars().count();
         // Different textual kinds retain their respective formatting at the seam.
-        if lo != hi && first.kind != last.kind && last.kind.accepts_text() {
+        if lo != hi && first.kind != last.kind && last.kind.accepts_text() && !suffix.is_empty() {
             merged.text = format!("{prefix}{replacement}");
             let mut tail = last.clone();
             tail.text = suffix.to_owned();
@@ -6493,11 +6496,16 @@ mod tests {
         assert_eq!(h.app.focus, Focus::None);
         h.key(Key::ArrowDown, Modifiers::NONE);
         assert_eq!(h.app.block_selection, Some((h.id(2), h.id(2))));
+        // First Escape closes the bar and keeps the block selection.
         h.key(Key::Escape, Modifiers::NONE);
-        assert_eq!(h.app.block_selection, Some((h.id(2), h.id(2))));
         assert!(bar_state(&h).rect.is_none());
+        assert_eq!(h.app.block_selection, Some((h.id(2), h.id(2))));
+        // Second Escape leaves the selection; the caret lands at the end.
+        h.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(h.app.block_selection, None);
+        assert_eq!(h.app.focus, Focus::Block(h.id(2)));
         h.type_text("Q");
-        assert_eq!(h.texts(), ["a", "b", "Q"]);
+        assert_eq!(h.texts(), ["a", "b", "cQ"]);
     }
 
     #[test]
@@ -6518,8 +6526,53 @@ mod tests {
         assert_eq!(h.app.focus, Focus::None);
         assert_eq!(h.app.block_selection, Some((h.id(1), h.id(2))));
         assert!(bar_state(&h).rect.is_none());
+        h.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(h.app.block_selection, None);
+        assert_eq!(h.app.focus, Focus::Block(h.id(2)));
         h.type_text("Q");
-        assert_eq!(h.texts(), ["alpha one", "Q"]);
+        assert_eq!(h.texts(), ["alpha one", "bravo two", "charlie threeQ"]);
+    }
+
+    #[test]
+    fn second_escape_leaves_block_selection_with_caret_at_the_end() {
+        let mut h = Harness::new(
+            "t",
+            &[
+                (BlockKind::Paragraph, "alpha"),
+                (BlockKind::Paragraph, "bravo"),
+            ],
+        );
+        h.caret_in(0, 0);
+        h.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(h.app.block_selection, Some((h.id(0), h.id(0))));
+        assert!(bar_state(&h).rect.is_some());
+        h.key(Key::Escape, Modifiers::NONE);
+        assert!(bar_state(&h).rect.is_none());
+        assert_eq!(h.app.block_selection, Some((h.id(0), h.id(0))));
+        h.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(h.app.block_selection, None);
+        assert_eq!(h.app.focus, Focus::Block(h.id(0)));
+        assert_eq!(h.app.cursors.get(&h.id(0)), Some(&(5, 5)));
+    }
+
+    #[test]
+    fn typing_after_leaving_block_selection_inserts_instead_of_replacing() {
+        let mut h = Harness::new(
+            "t",
+            &[
+                (BlockKind::Paragraph, "alpha"),
+                (BlockKind::Paragraph, "bravo"),
+                (BlockKind::Paragraph, "charlie"),
+            ],
+        );
+        h.caret_in(1, 2);
+        h.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(h.app.block_selection, Some((h.id(1), h.id(1))));
+        h.key(Key::Escape, Modifiers::NONE);
+        h.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(h.app.block_selection, None);
+        h.type_text("Q");
+        assert_eq!(h.texts(), ["alpha", "bravoQ", "charlie"]);
     }
 
     #[test]
@@ -6610,6 +6663,8 @@ mod tests {
         h.caret_in(1, 0);
         h.app.start_block_selection(&h.ctx.clone(), h.id(1));
         h.app.block_selection = Some((h.id(1), h.id(0)));
+        h.idle();
+        assert!(bar_state(&h).rect.is_some());
         h.key(Key::Escape, Modifiers::NONE);
         assert_eq!(h.app.block_selection, Some((h.id(1), h.id(0))));
         h.type_text("Q");
@@ -7197,6 +7252,40 @@ mod tests {
         assert_eq!(h.app.history.undo.len(), undo_count + 1);
         h.key(Key::Z, Modifiers::COMMAND);
         assert_eq!(h.texts(), ["first", "second", "third"]);
+    }
+
+    #[test]
+    fn ctrl_a_backspace_leaves_one_empty_paragraph_without_trailing_bullet() {
+        let mut h = Harness::new(
+            "t",
+            &[
+                (BlockKind::Paragraph, "alpha"),
+                (BlockKind::Bullet, "bravo"),
+            ],
+        );
+        h.caret_in(0, 2);
+        h.key(Key::A, Modifiers::COMMAND);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.app.page.blocks.len(), 1);
+        assert_eq!(h.app.page.blocks[0].kind, BlockKind::Paragraph);
+        assert_eq!(h.app.page.blocks[0].text, "");
+    }
+
+    #[test]
+    fn ctrl_a_typing_keeps_no_empty_bullet_from_the_tail() {
+        let mut h = Harness::new(
+            "t",
+            &[
+                (BlockKind::Paragraph, "alpha"),
+                (BlockKind::Bullet, "bravo"),
+            ],
+        );
+        h.caret_in(0, 2);
+        h.key(Key::A, Modifiers::COMMAND);
+        h.type_text("Q");
+        assert_eq!(h.app.page.blocks.len(), 1);
+        assert_eq!(h.app.page.blocks[0].kind, BlockKind::Paragraph);
+        assert_eq!(h.app.page.blocks[0].text, "Q");
     }
 
     #[test]
