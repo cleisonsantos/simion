@@ -547,6 +547,79 @@ impl Store {
         })
     }
 
+    /// Duplica a pagina `source` com toda a subarvore dela: a copia da raiz
+    /// recebe `root_title`; as descendentes mantem titulo e icone exatos. Cada
+    /// imagem ganha um asset proprio na pagina nova, porque assets pertencem a
+    /// pagina (ON DELETE CASCADE). Retorna quantas paginas foram criadas.
+    pub fn duplicate_page_tree(
+        &mut self,
+        source: PageId,
+        now: i64,
+        root_title: &str,
+    ) -> Result<usize> {
+        let Some(root) = self.page_meta(source)? else {
+            anyhow::bail!("pagina {source} nao existe");
+        };
+
+        struct PlannedPage {
+            origin: PageId,
+            parent: Option<usize>,
+            title: String,
+            icon: String,
+        }
+
+        // Plano em largura: o pai de cada copia ja existe no plano e os irmaos
+        // entram na ordem da barra lateral, entao a criacao preserva a ordem.
+        let mut plan: Vec<PlannedPage> = Vec::new();
+        plan.push(PlannedPage {
+            origin: source,
+            parent: None,
+            title: root_title.to_owned(),
+            icon: root.icon.clone(),
+        });
+        let mut cursor = 0;
+        while cursor < plan.len() {
+            let origin = plan[cursor].origin;
+            for child in child_ids_ordered(&self.conn, origin)? {
+                let meta = self
+                    .page_meta(child)?
+                    .ok_or_else(|| anyhow::anyhow!("pagina {child} nao existe"))?;
+                plan.push(PlannedPage {
+                    origin: child,
+                    parent: Some(cursor),
+                    title: meta.title,
+                    icon: meta.icon,
+                });
+            }
+            cursor += 1;
+        }
+
+        let mut copies: Vec<PageId> = Vec::with_capacity(plan.len());
+        for page in &plan {
+            let parent = match page.parent {
+                Some(index) => Some(copies[index]),
+                None => root.parent,
+            };
+            let meta = self.create_page(parent, &page.title, &page.icon, now)?;
+            let mut blocks = self.load_blocks(page.origin)?;
+            if blocks.is_empty() {
+                blocks.push(Block::new(0, BlockKind::Paragraph));
+            }
+            for block in &mut blocks {
+                if block.kind == BlockKind::Image
+                    && let Ok(asset_id) = block.text.parse::<u64>()
+                    && let Some(copy) = self.copy_asset(asset_id, meta.id)?
+                {
+                    block.text = copy.to_string();
+                }
+            }
+            let id = meta.id;
+            self.save_page(&Page { meta, blocks })?;
+            copies.push(id);
+        }
+        Ok(copies.len())
+    }
+
     /// Move `id` para ficar filha de `new_parent` (None = raiz), na posicao `index`
     /// (0 = primeiro) entre os irmaos de destino. `index` maior que o numero de
     /// irmaos e tratado como "no fim".
@@ -996,6 +1069,21 @@ fn page_parent(conn: &Connection, id: PageId) -> Result<Option<Option<PageId>>> 
     .map_err(Into::into)
 }
 
+/// Filhos diretos de `parent` na ordem da barra lateral: `sort`, depois titulo
+/// sem diferenciar maiusculas (mesmo criterio de `App::children_map`).
+fn child_ids_ordered(conn: &Connection, parent: PageId) -> Result<Vec<PageId>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM pages WHERE parent_id = ?1
+         ORDER BY sort ASC, title COLLATE NOCASE ASC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![parent], |row| row.get(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// Filhos do pai, na ordem gravada.
 fn sibling_ids(conn: &Connection, parent: Option<PageId>) -> Result<Vec<PageId>> {
     let mut stmt =
@@ -1151,6 +1239,15 @@ mod tests {
         pages.retain(|page| page.parent == parent);
         pages.sort_by_key(|page| page.sort);
         pages.into_iter().map(|page| page.sort).collect()
+    }
+
+    fn page_titled(store: &Store, parent: Option<PageId>, title: &str) -> PageMeta {
+        store
+            .list_pages()
+            .unwrap()
+            .into_iter()
+            .find(|page| page.parent == parent && page.title == title)
+            .unwrap_or_else(|| panic!("pagina {title:?} nao encontrada"))
     }
 
     #[test]
@@ -1743,6 +1840,168 @@ mod tests {
         assert_eq!(child_ids(&store, Some(pai.id)), vec![c.id, b.id, d.id]);
         assert_eq!(child_sorts(&store, Some(pai.id)), vec![0, 1, 2]);
         assert_eq!(child_ids(&store, None).last().copied(), Some(e.id));
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn duplicate_page_tree_copies_the_whole_subtree() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let pai = store.create_page(None, "Pai", "📓", now).unwrap();
+        let filha_a = store.create_page(Some(pai.id), "Filha A", "", now).unwrap();
+        let filha_b = store
+            .create_page(Some(pai.id), "Filha B", "🧪", now)
+            .unwrap();
+        let neta = store
+            .create_page(Some(filha_b.id), "Neta B1", "", now)
+            .unwrap();
+
+        for (meta, blocks) in [
+            (&pai, vec![Block::with_text(1, BlockKind::Heading1, "Pai")]),
+            (
+                &filha_a,
+                vec![
+                    Block::with_text(2, BlockKind::Paragraph, "corpo A"),
+                    Block {
+                        id: 5,
+                        kind: BlockKind::Todo,
+                        text: "feito".into(),
+                        checked: true,
+                        indent: 2,
+                        lang: "rust".into(),
+                        emoji: "🔥".into(),
+                    },
+                ],
+            ),
+            (
+                &filha_b,
+                vec![Block::with_text(3, BlockKind::Bullet, "item B")],
+            ),
+            (
+                &neta,
+                vec![Block::with_text(4, BlockKind::Todo, "tarefa B1")],
+            ),
+        ] {
+            store
+                .save_page(&Page {
+                    meta: meta.clone(),
+                    blocks,
+                })
+                .unwrap();
+        }
+
+        let total = store
+            .duplicate_page_tree(pai.id, now, "Pai (cópia)")
+            .unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(store.list_pages().unwrap().len(), 8);
+
+        let copia = page_titled(&store, None, "Pai (cópia)");
+        assert_eq!(copia.icon, "📓");
+        assert_eq!(child_ids(&store, None), vec![pai.id, copia.id]);
+
+        let copia_a = page_titled(&store, Some(copia.id), "Filha A");
+        let copia_b = page_titled(&store, Some(copia.id), "Filha B");
+        assert_eq!(copia_b.icon, "🧪");
+        assert_eq!(
+            child_ids(&store, Some(copia.id)),
+            vec![copia_a.id, copia_b.id]
+        );
+        let copia_neta = page_titled(&store, Some(copia_b.id), "Neta B1");
+        assert_eq!(child_ids(&store, Some(copia_b.id)), vec![copia_neta.id]);
+
+        for (origin, copy) in [
+            (pai.id, copia.id),
+            (filha_a.id, copia_a.id),
+            (filha_b.id, copia_b.id),
+            (neta.id, copia_neta.id),
+        ] {
+            assert_eq!(
+                store.load_blocks(copy).unwrap(),
+                store.load_blocks(origin).unwrap()
+            );
+        }
+
+        // A original continua com a subarvore dela, sem as copias.
+        assert_eq!(
+            child_ids(&store, Some(pai.id)),
+            vec![filha_a.id, filha_b.id]
+        );
+        assert_eq!(child_ids(&store, Some(filha_b.id)), vec![neta.id]);
+        assert_eq!(store.load_blocks(pai.id).unwrap()[0].text, "Pai");
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn duplicate_page_tree_of_empty_page_adds_an_empty_paragraph() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let vazia = store.create_page(None, "Vazia", "", now).unwrap();
+
+        let total = store
+            .duplicate_page_tree(vazia.id, now, "Vazia (cópia)")
+            .unwrap();
+        assert_eq!(total, 1);
+
+        let copia = page_titled(&store, None, "Vazia (cópia)");
+        assert_eq!(child_ids(&store, None), vec![vazia.id, copia.id]);
+        assert!(store.load_blocks(vazia.id).unwrap().is_empty());
+
+        let blocks = store.load_blocks(copia.id).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].kind, BlockKind::Paragraph);
+        assert!(blocks[0].text.is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn duplicate_page_tree_copies_image_assets_to_the_new_page() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let origem = store.create_page(None, "Com imagem", "", now).unwrap();
+        let original = store
+            .insert_asset(origem.id, "image/png", &[1, 2, 3, 4], 320, 200)
+            .unwrap();
+        store
+            .save_page(&Page {
+                meta: origem.clone(),
+                blocks: vec![Block::with_text(1, BlockKind::Image, original.to_string())],
+            })
+            .unwrap();
+
+        let total = store
+            .duplicate_page_tree(origem.id, now, "Com imagem (cópia)")
+            .unwrap();
+        assert_eq!(total, 1);
+
+        let copia = page_titled(&store, None, "Com imagem (cópia)");
+        let blocks = store.load_blocks(copia.id).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].kind, BlockKind::Image);
+        let copiada: u64 = blocks[0].text.parse().unwrap();
+        assert_ne!(copiada, original);
+
+        let asset = store.asset(copiada).unwrap().unwrap();
+        assert_eq!(asset.mime, "image/png");
+        assert_eq!(asset.bytes, vec![1, 2, 3, 4]);
+        assert_eq!((asset.width, asset.height), (320, 200));
+        assert_eq!(
+            store.page_asset_sizes(copia.id).unwrap(),
+            vec![(copiada, 320, 200)]
+        );
+
+        // O asset original continua na pagina original.
+        assert_eq!(
+            store.page_asset_sizes(origem.id).unwrap(),
+            vec![(original, 320, 200)]
+        );
+        assert!(store.asset(original).unwrap().is_some());
+
         drop(store);
         let _ = std::fs::remove_file(path);
     }
