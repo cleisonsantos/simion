@@ -853,56 +853,34 @@ impl App {
         let Some(meta) = self.meta_of(source).cloned() else {
             return;
         };
-        let blocks = if self.current == Some(source) {
-            self.page.blocks.clone()
-        } else {
-            self.store
-                .as_ref()
-                .and_then(|store| store.load_blocks(source).ok())
-                .unwrap_or_default()
-        };
+        // A duplicata e lida do banco, entao o que esta na tela precisa estar la.
         self.save_now();
         let title = format!("{} (cópia)", meta.display_title());
-        let created = {
-            let Some(store) = self.store.as_mut() else {
-                return;
-            };
-            match store.create_page(meta.parent, &title, &meta.icon, unix_now()) {
-                Ok(new_meta) => {
-                    let mut blocks = blocks;
-                    for block in &mut blocks {
-                        block.id = self.ids.next();
-                        // Assets belong to a page (ON DELETE CASCADE): give the
-                        // copy its own, or deleting the original breaks it.
-                        if block.kind == BlockKind::Image
-                            && let Ok(asset_id) = block.text.parse::<u64>()
-                            && let Ok(Some(copy)) = store.copy_asset(asset_id, new_meta.id)
-                        {
-                            block.text = copy.to_string();
-                        }
-                    }
-                    if blocks.is_empty() {
-                        blocks.push(Block::new(self.ids.next(), BlockKind::Paragraph));
-                    }
-                    let page = Page {
-                        meta: new_meta.clone(),
-                        blocks,
-                    };
-                    if let Err(err) = store.save_page(&page) {
-                        self.toast(format!("Erro ao duplicar: {err}"));
-                    }
-                    Some(new_meta)
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        let duplicated = store.duplicate_page_tree(source, unix_now(), &title);
+        match duplicated {
+            Ok(total) => {
+                self.reload_pages();
+                // `duplicate_page_tree` devolve so a contagem: a raiz nova e a
+                // pagina mais recente com o pai e o titulo da copia.
+                let new_root = self
+                    .pages
+                    .iter()
+                    .filter(|page| page.parent == meta.parent && page.title == title)
+                    .max_by_key(|page| page.id)
+                    .map(|page| page.id);
+                if let Some(new_root) = new_root {
+                    self.load_page_from_db(new_root);
                 }
-                Err(err) => {
-                    self.toast(format!("Erro ao duplicar: {err}"));
-                    None
+                if total > 1 {
+                    self.toast(format!("Página duplicada ({} subpáginas)", total - 1));
+                } else {
+                    self.toast("Página duplicada");
                 }
             }
-        };
-        if let Some(meta) = created {
-            self.reload_pages();
-            self.load_page_from_db(meta.id);
-            self.toast("Página duplicada");
+            Err(err) => self.toast(format!("Erro ao duplicar: {err}")),
         }
     }
 
