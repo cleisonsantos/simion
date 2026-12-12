@@ -16,7 +16,7 @@ use crate::markdown;
 use crate::model::{Block, BlockKind, IdGen, Page, PageId, PageMeta};
 use crate::search::SearchState;
 use crate::spell::EditorSpell;
-use crate::store::{Store, export_dir, unix_now};
+use crate::store::{Store, TrashPage, export_dir, unix_now};
 use crate::theme::{self, Mode, Palette, palette};
 use crate::updater::{self, ApplyOutcome, Release, UpdateMsg, UpdateState, UpdateStatus};
 
@@ -69,6 +69,11 @@ pub enum Action {
     },
     AskDelete(PageId),
     DeletePage(PageId),
+    OpenTrash,
+    CloseTrash,
+    RestorePage(PageId),
+    AskPurge(PageId),
+    PurgePage(PageId),
     DuplicatePage(PageId),
     FocusTitle,
     ToggleFavorite(PageId),
@@ -214,6 +219,9 @@ pub struct App {
     /// Total de blocos no SQLite, recalculado ao abrir as configurações.
     pub settings_block_count: i64,
     pub confirm_delete: Option<PageId>,
+    pub trash_open: bool,
+    pub trash: Vec<TrashPage>,
+    pub confirm_purge: Option<PageId>,
     /// Asset id shown in the full-size image modal viewer.
     pub image_viewer: Option<u64>,
     /// Image block id waiting for a `Ctrl+V` paste to replace its asset.
@@ -444,6 +452,9 @@ impl App {
             settings_open: false,
             settings_block_count: 0,
             confirm_delete: None,
+            trash_open: false,
+            trash: Vec::new(),
+            confirm_purge: None,
             image_viewer: None,
             pending_image_replace: None,
             pending_image_replace_until: 0.0,
@@ -889,6 +900,12 @@ impl App {
         let affected_current = self
             .current
             .is_some_and(|current| removed.contains(&current));
+        if affected_current {
+            self.save_now();
+            if self.dirty || self.revision_pending {
+                return;
+            }
+        }
         let result = self
             .store
             .as_mut()
@@ -898,12 +915,19 @@ impl App {
             self.toast(format!("Erro ao excluir: {err}"));
             return;
         }
-        self.page_moves
-            .undo
-            .retain(|entry| !removed.contains(&entry.id));
-        self.page_moves
-            .redo
-            .retain(|entry| !removed.contains(&entry.id));
+        let move_stays_available = |entry: &PageMove| {
+            !removed.contains(&entry.id)
+                && !entry
+                    .from
+                    .parent
+                    .is_some_and(|parent| removed.contains(&parent))
+                && !entry
+                    .to
+                    .parent
+                    .is_some_and(|parent| removed.contains(&parent))
+        };
+        self.page_moves.undo.retain(move_stays_available);
+        self.page_moves.redo.retain(move_stays_available);
         self.reload_pages();
         if affected_current {
             self.current = None;
@@ -922,7 +946,7 @@ impl App {
                 self.window_title.clear();
             }
         }
-        self.toast("Página excluída");
+        self.toast("Página movida para a lixeira");
     }
 
     pub fn reload_pages(&mut self) {
@@ -930,6 +954,46 @@ impl App {
             self.pages = store.list_pages().unwrap_or_default();
         }
         self.prune_collapsed();
+    }
+
+    fn reload_trash(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        match store.list_trash() {
+            Ok(trash) => self.trash = trash,
+            Err(err) => {
+                self.trash.clear();
+                self.toast(format!("Erro ao carregar a lixeira: {err}"));
+            }
+        }
+    }
+
+    fn restore_page(&mut self, id: PageId) {
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        match store.restore_page(id) {
+            Ok(_) => {
+                self.reload_pages();
+                self.toast("Página restaurada");
+                self.reload_trash();
+            }
+            Err(err) => self.toast(format!("Erro ao restaurar a página: {err}")),
+        }
+    }
+
+    fn purge_page(&mut self, id: PageId) {
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        match store.purge_page(id) {
+            Ok(()) => {
+                self.toast("Página excluída definitivamente");
+                self.reload_trash();
+            }
+            Err(err) => self.toast(format!("Erro ao excluir a página definitivamente: {err}")),
+        }
     }
 
     /// Chamadas que mudam a arvore passam por aqui: ajusta `collapsed` ao
@@ -1311,6 +1375,7 @@ impl App {
     }
 
     fn open_history(&mut self) {
+        self.close_trash();
         self.history_open = true;
         self.history_selected = None;
         self.page_menu = None;
@@ -1321,6 +1386,29 @@ impl App {
         self.image_viewer = None;
         self.confirm_delete = None;
         self.refresh_history_revisions();
+    }
+
+    fn open_trash(&mut self) {
+        self.close_history();
+        self.page_menu = None;
+        self.block_menu = None;
+        self.code_lang_menu = None;
+        self.close_emoji_picker();
+        self.slash = None;
+        self.settings_open = false;
+        self.markdown_open = false;
+        self.shortcuts_open = false;
+        self.search.open = false;
+        self.image_viewer = None;
+        self.confirm_delete = None;
+        self.confirm_purge = None;
+        self.trash_open = true;
+        self.reload_trash();
+    }
+
+    fn close_trash(&mut self) {
+        self.confirm_purge = None;
+        self.trash_open = false;
     }
 
     pub fn restore_revision(&mut self, created_at: i64) {
@@ -2058,6 +2146,14 @@ impl App {
                 self.confirm_delete = None;
                 self.delete_page(id);
             }
+            Action::OpenTrash => self.open_trash(),
+            Action::CloseTrash => self.close_trash(),
+            Action::RestorePage(id) => self.restore_page(id),
+            Action::AskPurge(id) => self.confirm_purge = Some(id),
+            Action::PurgePage(id) => {
+                self.confirm_purge = None;
+                self.purge_page(id);
+            }
             Action::DuplicatePage(id) => {
                 self.page_menu = None;
                 self.duplicate_page(id);
@@ -2489,6 +2585,14 @@ impl App {
 
     pub(crate) fn handle_keys(&mut self, ctx: &Context) {
         self.sync_editor_cursor(ctx);
+        if self.trash_open || self.confirm_purge.is_some() {
+            if self.consume(ctx, Key::Escape, Modifiers::NONE)
+                && self.confirm_purge.take().is_none()
+            {
+                self.close_trash();
+            }
+            return;
+        }
         // Ctrl+Shift+V: pede o clipboard ao eframe e marca o proximo
         // `Event::Paste` para passar direto ao `TextEdit` focado, sem o
         // parser de Markdown.
@@ -2841,7 +2945,9 @@ impl App {
             || self.page_menu.is_some()
             || self.emoji_picker.is_some()
             || self.slash.is_some()
-            || self.confirm_delete.is_some();
+            || self.confirm_delete.is_some()
+            || self.trash_open
+            || self.confirm_purge.is_some();
         if overlays_open {
             return;
         }

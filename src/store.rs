@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::markdown::parse_blocks;
 use crate::model::{Block, BlockKind, Page, PageId, PageMeta};
@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS pages (
     favorite    INTEGER NOT NULL DEFAULT 0,
     sort        INTEGER NOT NULL DEFAULT 0,
     created_at  INTEGER NOT NULL,
-    updated_at  INTEGER NOT NULL
+    updated_at  INTEGER NOT NULL,
+    deleted_at  INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_pages_parent ON pages(parent_id, sort);
 
@@ -64,6 +65,12 @@ CREATE TABLE IF NOT EXISTS revisions (
 pub struct Store {
     conn: Connection,
     path: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct TrashPage {
+    pub meta: PageMeta,
+    pub deleted_at: i64,
 }
 
 /// Options shared by the search overlay and store callers.
@@ -280,7 +287,7 @@ impl Store {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("criando {}", parent.display()))?;
         }
-        let conn = Connection::open(path)
+        let mut conn = Connection::open(path)
             .with_context(|| format!("abrindo o banco em {}", path.display()))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -289,6 +296,16 @@ impl Store {
              PRAGMA busy_timeout = 3000;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        let migration = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let has_deleted_at = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pages') WHERE name = 'deleted_at')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_deleted_at {
+            migration.execute("ALTER TABLE pages ADD COLUMN deleted_at INTEGER", [])?;
+        }
+        migration.commit()?;
 
         conn.create_scalar_function(
             "fold",
@@ -312,6 +329,7 @@ impl Store {
     }
 
     pub fn is_empty(&self) -> Result<bool> {
+        // Count trashed pages too so seed_if_empty only seeds an empty database.
         let count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM pages", [], |row| row.get(0))?;
@@ -356,44 +374,20 @@ impl Store {
     pub fn list_pages(&self) -> Result<Vec<PageMeta>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, parent_id, title, icon, favorite, sort, created_at, updated_at
-             FROM pages ORDER BY sort ASC, title COLLATE NOCASE ASC, id ASC",
+             FROM pages WHERE deleted_at IS NULL
+             ORDER BY sort ASC, title COLLATE NOCASE ASC, id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(PageMeta {
-                id: row.get(0)?,
-                parent: row.get(1)?,
-                title: row.get(2)?,
-                icon: row.get(3)?,
-                favorite: row.get::<_, i64>(4)? != 0,
-                sort: row.get(5)?,
-                created_at: row.get(6)?,
-                updated_at: row.get(7)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        let rows = stmt.query_map([], read_page_meta)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
+    // Internal lookup includes pages in the trash.
     pub fn page_meta(&self, id: PageId) -> Result<Option<PageMeta>> {
         self.conn
             .query_row(
                 "SELECT id, parent_id, title, icon, favorite, sort, created_at, updated_at FROM pages WHERE id = ?1",
                 params![id],
-                |row| {
-                    Ok(PageMeta {
-                        id: row.get(0)?,
-                        parent: row.get(1)?,
-                        title: row.get(2)?,
-                        icon: row.get(3)?,
-                        favorite: row.get::<_, i64>(4)? != 0,
-                        sort: row.get(5)?,
-                        created_at: row.get(6)?,
-                        updated_at: row.get(7)?,
-                    })
-                },
+                read_page_meta,
             )
             .optional()
             .map_err(Into::into)
@@ -524,16 +518,18 @@ impl Store {
         icon: &str,
         now: i64,
     ) -> Result<PageMeta> {
-        let sort: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(sort), 0) + 1 FROM pages WHERE parent_id IS ?1",
-            params![parent],
-            |row| row.get(0),
-        )?;
-        self.conn.execute(
+        let sort = next_page_sort(&self.conn, parent)?;
+        let created = self.conn.execute(
             "INSERT INTO pages (parent_id, title, icon, favorite, sort, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?5)",
+             SELECT ?1, ?2, ?3, 0, ?4, ?5, ?5
+             WHERE ?1 IS NULL OR EXISTS (
+                 SELECT 1 FROM pages WHERE id = ?1 AND deleted_at IS NULL
+             )",
             params![parent, title, icon, sort, now],
         )?;
+        if created == 0 {
+            anyhow::bail!("pagina pai nao esta ativa");
+        }
         let id = self.conn.last_insert_rowid();
         Ok(PageMeta {
             id,
@@ -748,15 +744,69 @@ impl Store {
     }
 
     pub fn delete_page(&mut self, id: PageId) -> Result<()> {
-        // ON DELETE CASCADE removes descendants, but only if the pragma is on.
-        self.conn
-            .execute("DELETE FROM pages WHERE id = ?1", params![id])?;
+        set_subtree_deleted_at(&self.conn, id, Some(unix_now()))
+    }
+
+    pub fn list_trash(&self) -> Result<Vec<TrashPage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, parent_id, title, icon, favorite, sort, created_at, updated_at, deleted_at
+             FROM pages
+             WHERE deleted_at IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM pages AS parent
+                 WHERE parent.id = pages.parent_id AND parent.deleted_at IS NOT NULL
+             )
+             ORDER BY deleted_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TrashPage {
+                meta: read_page_meta(row)?,
+                deleted_at: row.get(8)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    pub fn restore_page(&mut self, id: PageId) -> Result<PageId> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parent = tx
+            .query_row(
+                "SELECT parent.id FROM pages AS trashed
+                 LEFT JOIN pages AS parent
+                   ON parent.id = trashed.parent_id AND parent.deleted_at IS NULL
+                 WHERE trashed.id = ?1 AND trashed.deleted_at IS NOT NULL",
+                params![id],
+                |row| row.get::<_, Option<PageId>>(0),
+            )
+            .optional()?
+            .with_context(|| format!("pagina {id} nao esta na lixeira"))?;
+        let sort = next_page_sort(&tx, parent)?;
+        tx.execute(
+            "UPDATE pages SET parent_id = ?2, sort = ?3 WHERE id = ?1",
+            params![id, parent, sort],
+        )?;
+        set_subtree_deleted_at(&tx, id, None)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn purge_page(&mut self, id: PageId) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let deleted = tx.execute(
+            "DELETE FROM pages WHERE id = ?1 AND deleted_at IS NOT NULL",
+            params![id],
+        )?;
+        if deleted == 0 {
+            anyhow::bail!("pagina {id} nao esta na lixeira");
+        }
         // Remove any orphans defensively.
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM pages WHERE parent_id IS NOT NULL
              AND parent_id NOT IN (SELECT id FROM pages)",
             [],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -782,11 +832,13 @@ impl Store {
         // Titles retain priority over block matches, with one hit per page.
         for titles in [true, false] {
             let sql = if titles {
-                "SELECT id, title, icon, title, NULL FROM pages ORDER BY updated_at DESC"
+                "SELECT id, title, icon, title, NULL FROM pages
+                 WHERE deleted_at IS NULL ORDER BY updated_at DESC"
             } else {
                 "SELECT p.id, p.title, p.icon, b.text, b.ord
                  FROM blocks b JOIN pages p ON p.id = b.page_id
-                 WHERE b.kind != 'image' ORDER BY p.updated_at DESC, b.ord ASC"
+                 WHERE p.deleted_at IS NULL AND b.kind != 'image'
+                 ORDER BY p.updated_at DESC, b.ord ASC"
             };
             let mut stmt = self.conn.prepare(sql)?;
             let rows = stmt.query_map([], |row| {
@@ -1058,10 +1110,45 @@ fn insert_revision_tx(
     Ok(true)
 }
 
-/// Pai da pagina: `None` quando a pagina nao existe, `Some(None)` quando e raiz.
+fn read_page_meta(row: &Row<'_>) -> rusqlite::Result<PageMeta> {
+    Ok(PageMeta {
+        id: row.get(0)?,
+        parent: row.get(1)?,
+        title: row.get(2)?,
+        icon: row.get(3)?,
+        favorite: row.get::<_, i64>(4)? != 0,
+        sort: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn next_page_sort(conn: &Connection, parent: Option<PageId>) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(MAX(sort), 0) + 1 FROM pages
+         WHERE parent_id IS ?1 AND deleted_at IS NULL",
+        params![parent],
+        |row| row.get(0),
+    )?)
+}
+
+fn set_subtree_deleted_at(conn: &Connection, id: PageId, deleted_at: Option<i64>) -> Result<()> {
+    conn.execute(
+        "WITH RECURSIVE subtree(id) AS (
+             SELECT id FROM pages WHERE id = ?1
+             UNION
+             SELECT pages.id FROM pages JOIN subtree ON pages.parent_id = subtree.id
+         )
+         UPDATE pages SET deleted_at = ?2 WHERE id IN (SELECT id FROM subtree)",
+        params![id, deleted_at],
+    )?;
+    Ok(())
+}
+
+/// Pai da pagina ativa: `None` quando indisponivel, `Some(None)` quando e raiz.
 fn page_parent(conn: &Connection, id: PageId) -> Result<Option<Option<PageId>>> {
     conn.query_row(
-        "SELECT parent_id FROM pages WHERE id = ?1",
+        "SELECT parent_id FROM pages WHERE id = ?1 AND deleted_at IS NULL",
         params![id],
         |row| row.get::<_, Option<PageId>>(0),
     )
@@ -1073,7 +1160,7 @@ fn page_parent(conn: &Connection, id: PageId) -> Result<Option<Option<PageId>>> 
 /// sem diferenciar maiusculas (mesmo criterio de `App::children_map`).
 fn child_ids_ordered(conn: &Connection, parent: PageId) -> Result<Vec<PageId>> {
     let mut stmt = conn.prepare(
-        "SELECT id FROM pages WHERE parent_id = ?1
+        "SELECT id FROM pages WHERE parent_id = ?1 AND deleted_at IS NULL
          ORDER BY sort ASC, title COLLATE NOCASE ASC, id ASC",
     )?;
     let rows = stmt.query_map(params![parent], |row| row.get(0))?;
@@ -1086,8 +1173,10 @@ fn child_ids_ordered(conn: &Connection, parent: PageId) -> Result<Vec<PageId>> {
 
 /// Filhos do pai, na ordem gravada.
 fn sibling_ids(conn: &Connection, parent: Option<PageId>) -> Result<Vec<PageId>> {
-    let mut stmt =
-        conn.prepare("SELECT id FROM pages WHERE parent_id IS ?1 ORDER BY sort ASC, id ASC")?;
+    let mut stmt = conn.prepare(
+        "SELECT id FROM pages WHERE parent_id IS ?1 AND deleted_at IS NULL
+         ORDER BY sort ASC, id ASC",
+    )?;
     let rows = stmt.query_map(params![parent], |row| row.get(0))?;
     let mut out = Vec::new();
     for row in rows {
@@ -1223,6 +1312,9 @@ mod tests {
         for page in store.list_pages().unwrap() {
             store.delete_page(page.id).unwrap();
         }
+        for entry in store.list_trash().unwrap() {
+            store.purge_page(entry.meta.id).unwrap();
+        }
         assert!(store.list_pages().unwrap().is_empty());
         (store, path)
     }
@@ -1301,6 +1393,15 @@ mod tests {
         assert!(hits[0].snippet.contains("unicornio"));
 
         store.delete_page(meta.id).unwrap();
+        assert_eq!(store.load_blocks(meta.id).unwrap(), loaded.blocks);
+        assert!(
+            store
+                .list_trash()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.meta.id == meta.id)
+        );
+        store.purge_page(meta.id).unwrap();
         assert!(store.load_page(meta.id).unwrap().is_none());
         drop(store);
         let _ = std::fs::remove_file(path);
@@ -1545,9 +1646,352 @@ mod tests {
             .unwrap();
         let grandchild = store.create_page(Some(child.id), "Neto", "", now).unwrap();
         store.delete_page(parent.id).unwrap();
+        for id in [parent.id, child.id, grandchild.id] {
+            assert!(store.page_meta(id).unwrap().is_some());
+            assert!(!store.list_pages().unwrap().iter().any(|page| page.id == id));
+        }
+        store.purge_page(parent.id).unwrap();
         assert!(store.page_meta(parent.id).unwrap().is_none());
         assert!(store.page_meta(child.id).unwrap().is_none());
         assert!(store.page_meta(grandchild.id).unwrap().is_none());
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn trash_hides_a_subtree_and_preserves_its_pages_and_blocks() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let parent = store.create_page(None, "Pai", "", now).unwrap();
+        let child = store
+            .create_page(Some(parent.id), "Filha", "", now)
+            .unwrap();
+        let grandchild = store.create_page(Some(child.id), "Neta", "", now).unwrap();
+        for meta in [&parent, &child, &grandchild] {
+            store
+                .save_page(&Page {
+                    meta: meta.clone(),
+                    blocks: vec![Block::with_text(1, BlockKind::Paragraph, &meta.title)],
+                })
+                .unwrap();
+        }
+        store.set_favorite(child.id, true).unwrap();
+        store.delete_page(child.id).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE pages SET deleted_at = 1 WHERE id IN (?1, ?2)",
+                params![child.id, grandchild.id],
+            )
+            .unwrap();
+
+        store.delete_page(parent.id).unwrap();
+
+        assert!(store.list_pages().unwrap().is_empty());
+        let trash = store.list_trash().unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].meta.id, parent.id);
+        assert!(trash[0].deleted_at >= now);
+        for meta in [&parent, &child, &grandchild] {
+            assert_eq!(store.load_blocks(meta.id).unwrap()[0].text, meta.title);
+            let deleted_at: i64 = store
+                .conn
+                .query_row(
+                    "SELECT deleted_at FROM pages WHERE id = ?1",
+                    params![meta.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(deleted_at, trash[0].deleted_at);
+        }
+        let trashed_child = store.page_meta(child.id).unwrap().unwrap();
+        assert_eq!(trashed_child.parent, Some(parent.id));
+        assert!(trashed_child.favorite);
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn restore_keeps_active_parent_and_appends_among_active_siblings() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let parent = store.create_page(None, "Pai", "", now).unwrap();
+        let sibling = store.create_page(Some(parent.id), "Irmã", "", now).unwrap();
+        let child = store
+            .create_page(Some(parent.id), "Filha", "", now)
+            .unwrap();
+        let grandchild = store.create_page(Some(child.id), "Neta", "", now).unwrap();
+        store.delete_page(child.id).unwrap();
+
+        assert_eq!(store.list_trash().unwrap()[0].meta.id, child.id);
+        assert!(
+            store
+                .create_page(Some(child.id), "Inválida", "", now)
+                .is_err()
+        );
+        assert!(store.move_page(sibling.id, Some(child.id), 0).is_err());
+        let new_sibling = store
+            .create_page(Some(parent.id), "Nova irmã", "", now)
+            .unwrap();
+        assert_eq!(new_sibling.sort, sibling.sort + 1);
+        assert_eq!(
+            store.duplicate_page_tree(parent.id, now, "Cópia").unwrap(),
+            3
+        );
+
+        assert_eq!(store.restore_page(child.id).unwrap(), child.id);
+        assert!(store.restore_page(child.id).is_err());
+        assert!(store.restore_page(999_999).is_err());
+        assert!(store.list_trash().unwrap().is_empty());
+        let restored = store
+            .list_pages()
+            .unwrap()
+            .into_iter()
+            .find(|page| page.id == child.id)
+            .unwrap();
+        assert_eq!(restored.parent, Some(parent.id));
+        assert_eq!(restored.sort, new_sibling.sort + 1);
+        assert_eq!(child_ids(&store, Some(child.id)), vec![grandchild.id]);
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn restoring_a_leaf_keeps_its_active_parent() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let parent = store.create_page(None, "Pai", "", now).unwrap();
+        let leaf = store
+            .create_page(Some(parent.id), "Folha", "", now)
+            .unwrap();
+
+        store.delete_page(leaf.id).unwrap();
+        assert!(child_ids(&store, Some(parent.id)).is_empty());
+        assert_eq!(store.restore_page(leaf.id).unwrap(), leaf.id);
+
+        let restored = store
+            .list_pages()
+            .unwrap()
+            .into_iter()
+            .find(|page| page.id == leaf.id)
+            .unwrap();
+        assert_eq!(restored.parent, Some(parent.id));
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn restore_under_trashed_parent_promotes_the_subtree_to_root() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let active_root = store.create_page(None, "Ativa", "", now).unwrap();
+        let parent = store.create_page(None, "Pai", "", now).unwrap();
+        let child = store
+            .create_page(Some(parent.id), "Filha", "", now)
+            .unwrap();
+        let grandchild = store.create_page(Some(child.id), "Neta", "", now).unwrap();
+        store.delete_page(parent.id).unwrap();
+
+        assert_eq!(store.restore_page(child.id).unwrap(), child.id);
+        let restored = store.page_meta(child.id).unwrap().unwrap();
+        assert_eq!(restored.parent, None);
+        assert_eq!(restored.sort, active_root.sort + 1);
+        assert_eq!(child_ids(&store, None), vec![active_root.id, child.id]);
+        assert_eq!(child_ids(&store, Some(child.id)), vec![grandchild.id]);
+        let trash = store.list_trash().unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].meta.id, parent.id);
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn purge_removes_the_trashed_subtree_and_all_its_content() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let parent = store.create_page(None, "Pai", "", now).unwrap();
+        let child = store
+            .create_page(Some(parent.id), "Filha", "", now)
+            .unwrap();
+        let asset = store
+            .insert_asset(child.id, "image/png", &[1, 2, 3], 1, 1)
+            .unwrap();
+        let page = Page {
+            meta: child.clone(),
+            blocks: vec![Block::with_text(1, BlockKind::Image, asset.to_string())],
+        };
+        store
+            .save_page_with_revision(&page, Some("imagem\n"), 1_000)
+            .unwrap();
+
+        assert!(store.purge_page(parent.id).is_err());
+        assert_eq!(store.list_pages().unwrap().len(), 2);
+        store.delete_page(parent.id).unwrap();
+        assert_eq!(store.load_blocks(child.id).unwrap().len(), 1);
+        assert!(store.asset(asset).unwrap().is_some());
+        assert_eq!(store.revisions(child.id).unwrap().len(), 1);
+
+        store.purge_page(parent.id).unwrap();
+
+        assert!(store.page_meta(parent.id).unwrap().is_none());
+        assert!(store.page_meta(child.id).unwrap().is_none());
+        assert!(store.load_blocks(child.id).unwrap().is_empty());
+        assert!(store.asset(asset).unwrap().is_none());
+        assert!(store.revisions(child.id).unwrap().is_empty());
+        assert!(store.list_trash().unwrap().is_empty());
+        assert!(store.purge_page(parent.id).is_err());
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn trash_sorts_by_deletion_time_then_id_descending() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let newer = store.create_page(None, "Nova", "", now).unwrap();
+        let older = store.create_page(None, "Antiga", "", now).unwrap();
+        let tied = store.create_page(None, "Empatada", "", now).unwrap();
+        for page in [&newer, &older, &tied] {
+            store.delete_page(page.id).unwrap();
+        }
+        store
+            .conn
+            .execute(
+                "UPDATE pages SET deleted_at = CASE WHEN id = ?1 THEN 10 ELSE 20 END",
+                params![older.id],
+            )
+            .unwrap();
+
+        let order: Vec<_> = store
+            .list_trash()
+            .unwrap()
+            .into_iter()
+            .map(|page| page.meta.id)
+            .collect();
+        assert_eq!(order, vec![tied.id, newer.id, older.id]);
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn trash_hides_titles_and_blocks_from_search() {
+        let (mut store, path) = blank_store();
+        let meta = store.create_page(None, "Orquídea", "", unix_now()).unwrap();
+        store
+            .save_page(&Page {
+                meta: meta.clone(),
+                blocks: vec![Block::with_text(1, BlockKind::Paragraph, "Samambaia")],
+            })
+            .unwrap();
+        for query in ["orquidea", "samambaia"] {
+            assert_eq!(store.search(query, 10).unwrap()[0].page_id, meta.id);
+        }
+
+        store.delete_page(meta.id).unwrap();
+
+        for query in ["orquidea", "samambaia"] {
+            assert!(store.search(query, 10).unwrap().is_empty());
+        }
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn garbage_collection_keeps_assets_referenced_from_trash() {
+        let (mut store, path) = blank_store();
+        let meta = store.create_page(None, "Imagem", "", unix_now()).unwrap();
+        let kept = store
+            .insert_asset(meta.id, "image/png", &[1], 1, 1)
+            .unwrap();
+        let orphan = store
+            .insert_asset(meta.id, "image/png", &[2], 1, 1)
+            .unwrap();
+        store
+            .save_page(&Page {
+                meta: meta.clone(),
+                blocks: vec![Block::with_text(1, BlockKind::Image, kept.to_string())],
+            })
+            .unwrap();
+
+        store.delete_page(meta.id).unwrap();
+
+        assert_eq!(store.gc_orphan_assets().unwrap(), 1);
+        assert!(store.asset(kept).unwrap().is_some());
+        assert!(store.asset(orphan).unwrap().is_none());
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn opening_legacy_database_migrates_trash_column_and_preserves_content() {
+        let (store, path) = blank_store();
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE pages;
+             CREATE TABLE pages (
+                 id INTEGER PRIMARY KEY,
+                 parent_id INTEGER REFERENCES pages(id) ON DELETE CASCADE,
+                 title TEXT NOT NULL DEFAULT '',
+                 icon TEXT NOT NULL DEFAULT '',
+                 favorite INTEGER NOT NULL DEFAULT 0,
+                 sort INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             INSERT INTO pages (id, title, created_at, updated_at) VALUES (1, 'Legada', 100, 200);
+             INSERT INTO blocks (page_id, ord, kind, text) VALUES (1, 0, 'paragraph', 'Conteúdo');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = Store::open(&path).unwrap();
+        let pages = store.list_pages().unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].title, "Legada");
+        assert_eq!(store.load_blocks(1).unwrap()[0].text, "Conteúdo");
+        assert!(store.list_trash().unwrap().is_empty());
+        store.delete_page(1).unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert!(store.list_pages().unwrap().is_empty());
+        let trash = store.list_trash().unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].meta.id, 1);
+        assert_eq!(store.load_blocks(1).unwrap()[0].text, "Conteúdo");
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn trashed_pages_keep_the_store_from_reseeding() {
+        let (mut store, path) = temp_store();
+        let root = store
+            .list_pages()
+            .unwrap()
+            .into_iter()
+            .find(|page| page.parent.is_none())
+            .unwrap();
+        store.delete_page(root.id).unwrap();
+        assert!(store.list_pages().unwrap().is_empty());
+        assert!(!store.is_empty().unwrap());
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert!(!store.is_empty().unwrap());
+        assert!(store.list_pages().unwrap().is_empty());
+        assert_eq!(store.list_trash().unwrap().len(), 1);
+
         drop(store);
         let _ = std::fs::remove_file(path);
     }
@@ -2051,6 +2495,8 @@ mod tests {
         assert_eq!(store.copy_asset(999_999, copy.id).unwrap(), None);
 
         store.delete_page(source.id).unwrap();
+        assert!(store.asset(original).unwrap().is_some());
+        store.purge_page(source.id).unwrap();
         assert!(store.asset(original).unwrap().is_none());
         let asset = store.asset(copied).unwrap().unwrap();
         assert_eq!(asset.bytes, vec![7, 8, 9]);
@@ -2100,6 +2546,9 @@ mod tests {
             .unwrap();
 
         store.delete_page(gone.id).unwrap();
+        assert!(store.asset(gone_asset).unwrap().is_some());
+        assert_eq!(store.page_asset_sizes(gone.id).unwrap().len(), 1);
+        store.purge_page(gone.id).unwrap();
 
         assert!(store.asset(gone_asset).unwrap().is_none());
         assert!(store.page_asset_sizes(gone.id).unwrap().is_empty());
@@ -2425,11 +2874,9 @@ mod tests {
             .save_page_with_revision(&kept_page, Some("stay\n"), 1_000)
             .unwrap();
 
-        store
-            .conn
-            .execute("DELETE FROM pages WHERE id = ?1", params![gone.id])
-            .unwrap();
-
+        store.delete_page(gone.id).unwrap();
+        assert_eq!(store.revisions(gone.id).unwrap().len(), 1);
+        store.purge_page(gone.id).unwrap();
         assert!(store.revisions(gone.id).unwrap().is_empty());
         let kept_revs = store.revisions(kept.id).unwrap();
         assert_eq!(kept_revs.len(), 1);

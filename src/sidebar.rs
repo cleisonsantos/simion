@@ -172,7 +172,7 @@ impl App {
         widgets::section_label(ui, section, &p);
 
         let avail = ui.available_height();
-        let footer_space = 130.0;
+        let footer_space = 164.0;
         let list_height = (avail - footer_space).max(80.0);
         let dragging = !recent && self.drag_page.is_some();
         let scroll = ScrollArea::vertical()
@@ -366,6 +366,13 @@ impl App {
             );
             if settings.clicked() {
                 actions.push(Action::OpenSettings);
+            }
+
+            let trash = action_row(ui, "Lixeira", None, None, &p, |painter, rect, color| {
+                icons::trash(painter, rect, color, 1.3);
+            });
+            if trash.clicked() {
+                actions.push(Action::OpenTrash);
             }
 
             let theme_label = if self.mode == crate::theme::Mode::Light {

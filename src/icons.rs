@@ -275,6 +275,33 @@ pub fn keyboard(p: &Painter, rect: Rect, color: Color32, w: f32) {
     );
 }
 
+pub fn trash(p: &Painter, rect: Rect, color: Color32, w: f32) {
+    let (c, s) = geometry(rect);
+    let stroke = Stroke::new(w, color);
+    p.line_segment(
+        [c + vec2(-0.34, -0.19) * s, c + vec2(0.34, -0.19) * s],
+        stroke,
+    );
+    p.add(Shape::line(
+        vec![
+            c + vec2(-0.12, -0.19) * s,
+            c + vec2(-0.12, -0.32) * s,
+            c + vec2(0.12, -0.32) * s,
+            c + vec2(0.12, -0.19) * s,
+        ],
+        stroke,
+    ));
+    p.add(Shape::line(
+        vec![
+            c + vec2(-0.26, -0.19) * s,
+            c + vec2(-0.20, 0.33) * s,
+            c + vec2(0.20, 0.33) * s,
+            c + vec2(0.26, -0.19) * s,
+        ],
+        stroke,
+    ));
+}
+
 pub fn gear(p: &Painter, rect: Rect, color: Color32, w: f32) {
     let (c, s) = geometry(rect);
     let ring = s * 0.22;
