@@ -107,10 +107,12 @@ simion --update         # baixa e aplica a atualização, se houver
   da seleção. `Ctrl+Shift+↑/↓` move o bloco mantendo o foco, `Ctrl+D` duplica e
   `Ctrl+Home/End` vai ao início/fim da nota.
 - **Páginas hierárquicas** na barra lateral, com favoritos, ícone/emoji, renomear,
-  duplicar (a página e todas as subpáginas dela), excluir (com confirmação), exportar e
-  copiar Markdown. Reordene e aninhe arrastando; pelo teclado, `Alt+↑/↓` move entre
+  duplicar, mover para a Lixeira (com as subpáginas e mediante confirmação), exportar
+  e copiar Markdown. Reordene e aninhe arrastando; pelo teclado, `Alt+↑/↓` move entre
   irmãs, `Alt+Shift+↑` aninha sob a irmã anterior e `Alt+Shift+↓` sobe para o nível do
   pai.
+- **Lixeira** no rodapé da barra lateral. Restaure páginas com suas subpáginas
+  ou exclua tudo dessa subárvore de vez, com confirmação.
 - **Datas de edição** no cabeçalho da nota, alternando entre tempo relativo e
   data/hora com um clique. A barra lateral pode ser ordenada por editadas recentemente.
 - **Busca local** (`Ctrl+K`) em títulos e conteúdo, com trechos destacados e
@@ -359,7 +361,6 @@ atuais:
 
 - sem tabelas, blocos toggle, embeds ou bancos de dados;
 - sem colaboração, comentários ou sincronização;
-- sem lixeira: excluir uma página é definitivo (com confirmação);
 - o histórico é por nota e limitado às 100 versões mais recentes; não há histórico
   global do caderno;
 - verificação ortográfica só em português do Brasil (dicionário embutido);

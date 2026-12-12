@@ -7,6 +7,7 @@ use eframe::egui::{
 
 use crate::app::{Action, App, Focus, PendingFocus};
 use crate::emoji_data::{self, EmojiCategory};
+use crate::icons;
 use crate::markdown;
 use crate::model::{Block, BlockKind};
 use crate::syntax;
@@ -32,6 +33,8 @@ impl App {
         self.history_overlay(ctx, &mut actions);
         self.image_viewer_overlay(ctx);
         self.delete_overlay(ctx, &mut actions);
+        self.trash_overlay(ctx, &mut actions);
+        self.purge_overlay(ctx, &mut actions);
         self.toast_overlay(ctx);
         self.drop_overlay(ctx);
         actions
@@ -1797,9 +1800,9 @@ impl App {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(if has_children {
-                    "As subpáginas também serão excluídas. Não há como desfazer."
+                    "As subpáginas também vão para a Lixeira. Você pode restaurar tudo por lá."
                 } else {
-                    "Esta ação não pode ser desfeita."
+                    "A página vai para a Lixeira e pode ser restaurada por lá."
                 })
                 .size(12.0)
                 .color(p.muted),
@@ -1820,6 +1823,176 @@ impl App {
         });
         if close || response.should_close() {
             self.confirm_delete = None;
+        }
+    }
+
+    fn trash_overlay(&self, ctx: &Context, actions: &mut Vec<Action>) {
+        if !self.trash_open {
+            return;
+        }
+        let p = self.palette;
+        let modal = Modal::new(Id::unique("simion-trash"))
+            .backdrop_color(if p.dark {
+                Color32::from_black_alpha(160)
+            } else {
+                Color32::from_black_alpha(50)
+            })
+            .frame(
+                widgets::popup_frame(&p)
+                    .inner_margin(Margin::same(20))
+                    .corner_radius(14),
+            );
+        let response = modal.show(ctx, |ui| {
+            let viewport = ctx.content_rect();
+            ui.set_width((viewport.width() - 56.0).clamp(0.0, 560.0));
+            ui.label(
+                RichText::new("Lixeira")
+                    .font(FontId::new(18.0, family(FONT_SEMIBOLD)))
+                    .color(p.text),
+            );
+            ui.label(
+                RichText::new("Restaure páginas ou exclua de vez as que não precisa mais.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            ui.add_space(12.0);
+            if self.trash.is_empty() {
+                ui.label(RichText::new("A lixeira está vazia.").color(p.muted));
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("trash-pages")
+                    .max_height((viewport.height() - 200.0).clamp(80.0, 360.0))
+                    .show(ui, |ui| {
+                        for entry in &self.trash {
+                            ui.push_id(entry.meta.id, |ui| {
+                                let (row, _) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 34.0),
+                                    Sense::hover(),
+                                );
+                                let mut buttons = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(row)
+                                        .layout(Layout::right_to_left(Align::Center)),
+                                );
+                                if widgets::danger_button(&mut buttons, "Excluir de vez", &p)
+                                    .clicked()
+                                {
+                                    actions.push(Action::AskPurge(entry.meta.id));
+                                }
+                                if widgets::ghost_button(&mut buttons, "Restaurar", &p).clicked() {
+                                    actions.push(Action::RestorePage(entry.meta.id));
+                                }
+
+                                let details_rect = row
+                                    .with_max_x((buttons.min_rect().left() - 12.0).max(row.left()));
+                                let mut details = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(details_rect)
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                );
+                                let (icon_rect, _) =
+                                    details.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                                if entry.meta.icon.trim().is_empty() {
+                                    icons::file(details.painter(), icon_rect, p.faint, 1.2);
+                                } else {
+                                    details.painter().text(
+                                        icon_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        &entry.meta.icon,
+                                        FontId::new(14.0, FontFamily::Proportional),
+                                        p.text,
+                                    );
+                                }
+                                details.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(entry.meta.display_title())
+                                                .size(13.0)
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "Excluída em {}",
+                                                format_page_date(entry.deleted_at)
+                                            ))
+                                            .size(12.0)
+                                            .color(p.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                            ui.add_space(8.0);
+                        }
+                    });
+            }
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::ghost_button(ui, "Fechar", &p).clicked() {
+                    actions.push(Action::CloseTrash);
+                }
+            });
+        });
+        if self.confirm_purge.is_none() && response.should_close() {
+            actions.push(Action::CloseTrash);
+        }
+    }
+
+    fn purge_overlay(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let Some(id) = self.confirm_purge else {
+            return;
+        };
+        let Some(entry) = self.trash.iter().find(|entry| entry.meta.id == id) else {
+            self.confirm_purge = None;
+            return;
+        };
+        let p = self.palette;
+        let modal = Modal::new(Id::unique("simion-purge"))
+            .backdrop_color(if p.dark {
+                Color32::from_black_alpha(160)
+            } else {
+                Color32::from_black_alpha(50)
+            })
+            .frame(
+                widgets::popup_frame(&p)
+                    .inner_margin(Margin::same(20))
+                    .corner_radius(14),
+            );
+        let response = modal.show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.label(
+                RichText::new("Excluir de vez?")
+                    .font(FontId::new(18.0, family(FONT_SEMIBOLD)))
+                    .color(p.text),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("“{}”", entry.meta.display_title()))
+                    .font(FontId::new(13.0, family(FONT_MEDIUM)))
+                    .color(p.text),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("As subpáginas também serão excluídas. Esta ação é irreversível.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            ui.add_space(16.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::danger_button(ui, "Excluir de vez", &p).clicked() {
+                    actions.push(Action::PurgePage(id));
+                }
+                ui.add_space(6.0);
+                widgets::ghost_button(ui, "Cancelar", &p).clicked()
+            })
+            .inner
+        });
+        if response.inner || response.should_close() {
+            self.confirm_purge = None;
         }
     }
 
