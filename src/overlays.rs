@@ -970,6 +970,12 @@ impl App {
                             ("Alt ↑ ↓", "Mover bloco"),
                             ("Ctrl Alt 1-3", "Transformar em título"),
                             ("Ctrl Alt 0", "Voltar a texto"),
+                            ("Enter", "Dividir o bloco"),
+                            (
+                                "Backspace",
+                                "No início: juntar com o bloco anterior / diminuir recuo",
+                            ),
+                            ("Delete", "No fim: juntar o próximo bloco"),
                         ],
                         &p,
                     );
