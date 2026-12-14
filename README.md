@@ -331,8 +331,8 @@ cargo test
 
 A suíte cobre o parser inline (inclusive marcadores aninhados e links), ida-e-volta
 Markdown ⇄ blocos, atalhos, conversão char/byte, CRUD do SQLite, exclusão em cascata,
-busca sem acentos, verificação ortográfica, imagens e histórico de versões. São mais
-de 270 testes.
+busca sem acentos, verificação ortográfica, imagens e histórico de versões. São 296
+testes.
 
 O binário de release também foi aberto com o **MCP do REA** (ferramenta de engenharia
 reversa), que o identificou como `format=elf`, `kind=executable`, `architecture=x86_64`
