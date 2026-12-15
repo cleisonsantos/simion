@@ -68,6 +68,7 @@ jobs:
       - name: Smoke do deb e rpm (AppStream)
         shell: bash
         run: |
+          VERSION="${{ steps.version.outputs.version }}"
           dpkg-deb -c dist/*.deb | grep -q 'usr/share/metainfo/com.cleisonsantos.simion.appdata.xml' \
             || { echo "✗ .deb sem com.cleisonsantos.simion.appdata.xml" >&2; exit 1; }
           if command -v rpm >/dev/null 2>&1; then
@@ -77,6 +78,11 @@ jobs:
             bsdtar -tf dist/*.rpm | grep -q 'usr/share/metainfo/com.cleisonsantos.simion.appdata.xml' \
               || { echo "✗ .rpm sem com.cleisonsantos.simion.appdata.xml" >&2; exit 1; }
           fi
+          tmp=$(mktemp -d)
+          dpkg-deb -x dist/*.deb "$tmp"
+          grep -q "<release version=\"${VERSION}\"" "$tmp/usr/share/metainfo/com.cleisonsantos.simion.appdata.xml" \
+            || { echo "✗ .deb com metainfo AppStream sem <release version=\"${VERSION}\">" >&2; rm -rf "$tmp"; exit 1; }
+          rm -rf "$tmp"
 
       - name: AppImage
         shell: bash

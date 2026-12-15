@@ -11,4 +11,4 @@ Icon=simion
 Terminal=false
 Categories=Office;Utility;
 Keywords=anotações;notas;markdown;tarefas;sqlite;local;notes;notion;
-StartupWMClass=simion
+StartupWMClass=com.cleisonsantos.simion
