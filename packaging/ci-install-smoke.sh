@@ -25,6 +25,7 @@ PREFIX="$T/prefix" ./install.sh --dry-run
 PREFIX="$T/prefix" ./install.sh
 "$T/prefix/bin/simion" --version
 [[ -f "$T/prefix/share/applications/simion.desktop" ]] || fail "simion.desktop não instalado"
+grep -q '^StartupWMClass=com.cleisonsantos.simion$' "$T/prefix/share/applications/simion.desktop" || fail "simion.desktop sem StartupWMClass correto"
 [[ -f "$T/prefix/share/icons/hicolor/512x512/apps/simion.png" ]] || fail "ícone 512 não instalado"
 
 PREFIX="$T/prefix" ./install.sh || fail "segunda instalação falhou"

@@ -46,3 +46,9 @@ jobs:
             exit 0
           fi
           appstreamcli validate --no-net "$file"
+          ver=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          rel=$(grep -o 'release version="[^"]*"' "$file" | head -n1 | cut -d'"' -f2)
+          if [ "$ver" != "$rel" ]; then
+            echo "::error::Versão do metainfo AppStream ($rel) difere da versão do Cargo.toml ($ver); atualize packaging/com.cleisonsantos.simion.appdata.xml"
+            exit 1
+          fi
