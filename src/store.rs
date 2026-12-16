@@ -181,6 +181,8 @@ pub struct SearchHit {
     pub title: String,
     pub icon: String,
     pub snippet: String,
+    /// Intervalo (char offsets) do destaque dentro de `snippet`.
+    pub snippet_match: Option<(usize, usize)>,
     pub block_ord: Option<i64>,
     pub match_chars: Option<(usize, usize)>,
 }
@@ -859,15 +861,18 @@ impl Store {
                     continue;
                 };
                 seen.insert(page_id);
+                let (snippet_text, snippet_match) = if titles {
+                    (String::new(), None)
+                } else {
+                    let (text_snippet, range) = snippet(&text, match_chars);
+                    (text_snippet, Some(range))
+                };
                 hits.push(SearchHit {
                     page_id,
                     title,
                     icon,
-                    snippet: if titles {
-                        String::new()
-                    } else {
-                        snippet(&text, query)
-                    },
+                    snippet: snippet_text,
+                    snippet_match,
                     block_ord,
                     match_chars: Some(match_chars),
                 });
@@ -1213,17 +1218,18 @@ pub fn fold(text: &str) -> String {
     out
 }
 
-fn snippet(text: &str, query: &str) -> String {
-    let haystack = fold(text);
-    let needle = fold(query);
-    let Some(byte_match) = haystack.find(&needle) else {
-        return text.chars().take(90).collect();
-    };
-    let char_match = haystack[..byte_match].chars().count();
+fn snippet(text: &str, matched: (usize, usize)) -> (String, (usize, usize)) {
     let chars: Vec<char> = text.chars().collect();
     let total = chars.len();
-    let start = char_match.saturating_sub(30);
-    let end = (char_match + needle.chars().count() + 55).min(total);
+    let matched_start = matched.0.min(total);
+    let matched_end = matched.1.clamp(matched_start, total);
+    let start = matched_start.saturating_sub(30);
+    let end = (matched_end + 55).min(total);
+    let prefix = usize::from(start > 0);
+    let highlight = (
+        prefix + (matched_start - start),
+        prefix + (matched_end - start),
+    );
     let mut out = String::new();
     if start > 0 {
         out.push('…');
@@ -1234,7 +1240,7 @@ fn snippet(text: &str, query: &str) -> String {
     if end < total {
         out.push('…');
     }
-    out
+    (out, highlight)
 }
 
 pub fn unix_now() -> i64 {
@@ -1632,6 +1638,108 @@ mod tests {
             "Pré ação"
         );
 
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn snippet_centers_on_match_and_preserves_offsets_with_newline() {
+        let text = format!("{}xyz\ncasa{}", "a".repeat(50), " b".repeat(40));
+        let (long_snippet, range) = snippet(&text, (54, 58));
+        assert!(long_snippet.starts_with('…'));
+        assert!(long_snippet.ends_with('…'));
+        assert!(!long_snippet.contains('\n'));
+        assert_eq!(range, (31, 35));
+        let highlighted: String = long_snippet
+            .chars()
+            .skip(range.0)
+            .take(range.1 - range.0)
+            .collect();
+        assert_eq!(highlighted, "casa");
+        assert_eq!(long_snippet.chars().nth(range.0 - 1), Some(' '));
+
+        let (short_snippet, short_range) = snippet("a casa pequena", (2, 6));
+        assert_eq!(short_snippet, "a casa pequena");
+        assert_eq!(short_range, (2, 6));
+    }
+
+    #[test]
+    fn search_snippet_match_honors_regex_beyond_first_90_chars() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let meta = store.create_page(None, "Praia", "", now).unwrap();
+        let text = format!("{}casa aqui na praia", "enchimento ".repeat(15));
+        store
+            .save_page(&Page {
+                meta: meta.clone(),
+                blocks: vec![Block::with_text(1, BlockKind::Paragraph, &text)],
+            })
+            .unwrap();
+        let hits = store
+            .search_with(
+                "casa|apartamento",
+                SearchOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page_id, meta.id);
+        assert!(hits[0].block_ord.is_some());
+        assert!(hits[0].snippet.starts_with('…'));
+        assert!(hits[0].snippet.contains("casa"));
+        let slice_chars = |text: &str, (start, end): (usize, usize)| -> String {
+            text.chars().skip(start).take(end - start).collect()
+        };
+        assert_eq!(
+            slice_chars(&hits[0].snippet, hits[0].snippet_match.unwrap()),
+            "casa"
+        );
+        assert_eq!(
+            slice_chars(&hits[0].snippet, hits[0].snippet_match.unwrap()),
+            slice_chars(&text, hits[0].match_chars.unwrap())
+        );
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn search_snippet_match_honors_match_case() {
+        let (mut store, path) = blank_store();
+        let now = unix_now();
+        let meta = store.create_page(None, "Titulo", "", now).unwrap();
+        let text = "a casa pequena e a Casa grande";
+        store
+            .save_page(&Page {
+                meta: meta.clone(),
+                blocks: vec![Block::with_text(1, BlockKind::Paragraph, text)],
+            })
+            .unwrap();
+        let hits = store
+            .search_with(
+                "Casa",
+                SearchOptions {
+                    match_case: true,
+                    ..Default::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].snippet_match, Some((19, 23)));
+        let slice_chars = |text: &str, (start, end): (usize, usize)| -> String {
+            text.chars().skip(start).take(end - start).collect()
+        };
+        assert_eq!(
+            slice_chars(&hits[0].snippet, hits[0].snippet_match.unwrap()),
+            "Casa"
+        );
+        assert_eq!(
+            slice_chars(&hits[0].snippet, hits[0].snippet_match.unwrap()),
+            slice_chars(text, hits[0].match_chars.unwrap())
+        );
         drop(store);
         let _ = std::fs::remove_file(path);
     }
