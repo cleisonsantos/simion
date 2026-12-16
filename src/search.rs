@@ -44,6 +44,7 @@ impl App {
                 title: meta.display_title().to_owned(),
                 icon: meta.icon,
                 snippet: String::new(),
+                snippet_match: None,
                 block_ord: None,
                 match_chars: None,
             })
@@ -261,7 +262,7 @@ impl App {
                         for (index, hit) in results.iter().enumerate() {
                             let is_selected = index == selected;
                             let (rect, row_response) =
-                                result_row(ui, hit, is_selected, &query, &p, width - 20.0);
+                                result_row(ui, hit, is_selected, &p, width - 20.0);
                             if row_response.clicked() {
                                 self.search.pending_open = Some(hit.clone());
                                 new_selected = index;
@@ -321,7 +322,6 @@ fn result_row(
     ui: &mut Ui,
     hit: &SearchHit,
     selected: bool,
-    query: &str,
     p: &Palette,
     width: f32,
 ) -> (Rect, egui::Response) {
@@ -365,13 +365,16 @@ fn result_row(
     } else {
         title
     };
-    let title_galley = ui.fonts_mut(|fonts| {
-        fonts.layout_no_wrap(
-            title.to_owned(),
-            FontId::new(13.5, family(FONT_SEMIBOLD)),
-            p.text,
-        )
-    });
+    let title_highlight = match (hit.block_ord, hit.match_chars) {
+        (None, Some((start, end))) if start < end && !hit.title.trim().is_empty() => {
+            let from = crate::markdown::char_to_byte(title, start);
+            let to = crate::markdown::char_to_byte(title, end);
+            (from < to).then_some((from, to))
+        }
+        _ => None,
+    };
+    let title_job = title_highlight_job(title, title_highlight, p);
+    let title_galley = ui.fonts_mut(|fonts| fonts.layout_job(title_job));
     let title_clip = ui.painter().with_clip_rect(Rect::from_min_max(
         pos2(rect.left() + 38.0, rect.top()),
         pos2(rect.right() - 8.0, rect.top() + 30.0),
@@ -383,7 +386,7 @@ fn result_row(
     );
 
     if !hit.snippet.is_empty() {
-        let job = snippet_job(&hit.snippet, query, p, width - 46.0);
+        let job = snippet_job(&hit.snippet, hit.snippet_match, p, width - 46.0);
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         let clip = ui.painter().with_clip_rect(Rect::from_min_max(
             pos2(rect.left() + 38.0, rect.top() + 26.0),
@@ -395,35 +398,12 @@ fn result_row(
     (rect, response)
 }
 
-fn match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
-    use crate::markdown;
-    use crate::store::fold;
-    let haystack = fold(text);
-    let needle = fold(query.trim());
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut start = 0;
-    while start < haystack.len() {
-        let Some(position) = haystack[start..].find(&needle) else {
-            break;
-        };
-        let byte = start + position;
-        let char_start = haystack[..byte].chars().count();
-        let char_end = char_start + needle.chars().count();
-        let from = markdown::char_to_byte(text, char_start);
-        let to = markdown::char_to_byte(text, char_end);
-        out.push(from..to);
-        start = byte + needle.len();
-        if out.len() >= 8 {
-            break;
-        }
-    }
-    out
-}
-
-fn snippet_job(snippet: &str, query: &str, p: &Palette, wrap: f32) -> LayoutJob {
+fn snippet_job(
+    snippet: &str,
+    match_range: Option<(usize, usize)>,
+    p: &Palette,
+    wrap: f32,
+) -> LayoutJob {
     let mut job = LayoutJob {
         text: snippet.to_owned(),
         ..Default::default()
@@ -431,9 +411,6 @@ fn snippet_job(snippet: &str, query: &str, p: &Palette, wrap: f32) -> LayoutJob 
     job.wrap.max_width = wrap;
     job.wrap.max_rows = 2;
     job.break_on_newline = false;
-
-    let matches = match_ranges(snippet, query);
-    let _ = &matches;
 
     let normal_format = || TextFormat {
         font_id: FontId::new(12.0, family(FONT_BODY)),
@@ -446,25 +423,28 @@ fn snippet_job(snippet: &str, query: &str, p: &Palette, wrap: f32) -> LayoutJob 
         ..Default::default()
     };
 
-    let mut covered = 0usize;
+    let highlight = match_range.and_then(|(start, end)| {
+        let from = crate::markdown::char_to_byte(snippet, start);
+        let to = crate::markdown::char_to_byte(snippet, end);
+        (start < end && from < to).then_some((from, to))
+    });
+
     let text_len = snippet.len();
-    for range in matches {
-        if range.start > covered {
+    let mut covered = 0usize;
+    if let Some((from, to)) = highlight {
+        if from > covered {
             job.sections.push(LayoutSection {
                 leading_space: 0.0,
-                byte_range: ByteIndex(covered)..ByteIndex(range.start),
+                byte_range: ByteIndex(covered)..ByteIndex(from),
                 format: normal_format(),
             });
         }
         job.sections.push(LayoutSection {
             leading_space: 0.0,
-            byte_range: ByteIndex(range.start)..ByteIndex(range.end),
+            byte_range: ByteIndex(from)..ByteIndex(to),
             format: match_format(),
         });
-        covered = range.end;
-        if covered >= text_len {
-            break;
-        }
+        covered = to;
     }
     if covered < text_len {
         job.sections.push(LayoutSection {
@@ -472,6 +452,48 @@ fn snippet_job(snippet: &str, query: &str, p: &Palette, wrap: f32) -> LayoutJob 
             byte_range: ByteIndex(covered)..ByteIndex(text_len),
             format: normal_format(),
         });
+    }
+    job
+}
+
+fn title_highlight_job(title: &str, highlight: Option<(usize, usize)>, p: &Palette) -> LayoutJob {
+    let mut job = LayoutJob::simple(
+        title.to_owned(),
+        FontId::new(13.5, family(FONT_SEMIBOLD)),
+        p.text,
+        f32::INFINITY,
+    );
+    if let Some((from, to)) = highlight.filter(|(from, to)| from < to) {
+        let match_format = TextFormat {
+            font_id: FontId::new(13.5, family(FONT_SEMIBOLD)),
+            color: p.accent_text,
+            ..Default::default()
+        };
+        job.sections.clear();
+        let normal_format = TextFormat {
+            font_id: FontId::new(13.5, family(FONT_SEMIBOLD)),
+            color: p.text,
+            ..Default::default()
+        };
+        if from > 0 {
+            job.sections.push(LayoutSection {
+                leading_space: 0.0,
+                byte_range: ByteIndex(0)..ByteIndex(from),
+                format: normal_format.clone(),
+            });
+        }
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: ByteIndex(from)..ByteIndex(to),
+            format: match_format,
+        });
+        if to < title.len() {
+            job.sections.push(LayoutSection {
+                leading_space: 0.0,
+                byte_range: ByteIndex(to)..ByteIndex(title.len()),
+                format: normal_format,
+            });
+        }
     }
     job
 }
@@ -507,6 +529,7 @@ mod tests {
             title: "Primeira".into(),
             icon: String::new(),
             snippet: String::new(),
+            snippet_match: None,
             block_ord: None,
             match_chars: Some((0, 4)),
         };
@@ -515,6 +538,7 @@ mod tests {
             title: "Segunda".into(),
             icon: String::new(),
             snippet: "Uma citação".into(),
+            snippet_match: Some((4, 11)),
             block_ord: Some(3),
             match_chars: Some((4, 11)),
         };
@@ -540,6 +564,57 @@ mod tests {
             Action::OpenSearchHit(hit) => assert_eq!(hit, &second),
             other => panic!("esperava Action::OpenSearchHit, veio {other:?}"),
         }
+    }
+
+    #[test]
+    fn snippet_job_highlights_only_the_received_range() {
+        let p = crate::theme::palette(crate::theme::Mode::Light);
+        let snippet = "a casa e a Casa grande";
+        let job = snippet_job(snippet, Some((11, 15)), &p, 400.0);
+        let highlighted: Vec<_> = job
+            .sections
+            .iter()
+            .filter(|section| section.format.color == p.accent_text)
+            .collect();
+        assert_eq!(highlighted.len(), 1);
+        assert_eq!(highlighted[0].byte_range.start.0, 11);
+        assert_eq!(highlighted[0].byte_range.end.0, 15);
+        assert_eq!(
+            &snippet[highlighted[0].byte_range.start.0..highlighted[0].byte_range.end.0],
+            "Casa"
+        );
+        assert_eq!(highlighted[0].format.font_id.family, family(FONT_SEMIBOLD));
+
+        let job = snippet_job(snippet, None, &p, 400.0);
+        assert!(
+            job.sections
+                .iter()
+                .all(|section| section.format.color != p.accent_text)
+        );
+    }
+
+    #[test]
+    fn title_highlight_job_highlights_only_the_received_range() {
+        let p = crate::theme::palette(crate::theme::Mode::Light);
+        let title = "Titulo Unico";
+        let job = title_highlight_job(title, Some((0, 6)), &p);
+        let highlighted: Vec<_> = job
+            .sections
+            .iter()
+            .filter(|section| section.format.color == p.accent_text)
+            .collect();
+        assert_eq!(highlighted.len(), 1);
+        assert_eq!(
+            &title[highlighted[0].byte_range.start.0..highlighted[0].byte_range.end.0],
+            "Titulo"
+        );
+
+        let job = title_highlight_job(title, None, &p);
+        assert!(
+            job.sections
+                .iter()
+                .all(|section| section.format.color != p.accent_text)
+        );
     }
 
     #[test]
