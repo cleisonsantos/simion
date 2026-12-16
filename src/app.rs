@@ -845,6 +845,7 @@ impl App {
                 }
                 self.reload_pages();
                 self.load_page_from_db(meta.id);
+                self.sidebar_scroll_to = Some(meta.id);
                 if let Some(parent) = parent {
                     self.expand_page(parent);
                 }

@@ -497,7 +497,7 @@ fn render_tree(
     actions: &mut Vec<Action>,
     budget: &mut usize,
 ) {
-    if depth > 12 || *budget == 0 {
+    if *budget == 0 {
         return;
     }
     let Some(ids) = children.get(&parent) else {
@@ -545,6 +545,15 @@ fn render_tree(
     }
 }
 
+/// Horizontal offset of a row's content: grows 14 px per depth level but
+/// saturates so the total never exceeds `row_width - 130.0` (for widths
+/// >= 150), always leaving room for the label. Deeper pages are drawn
+/// aligned with the last indented level.
+fn indent_x(depth: usize, row_width: f32) -> f32 {
+    let limite = (row_width - 134.0).max(0.0);
+    4.0 + (depth as f32 * 14.0).min(limite)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn page_row(
     ui: &mut Ui,
@@ -590,7 +599,7 @@ fn page_row(
         ui.painter().rect_filled(rect, 5, fill);
     }
 
-    let mut x = 4.0 + depth as f32 * 14.0;
+    let mut x = indent_x(depth, rect.width());
     let chevron_rect = Rect::from_center_size(
         pos2(rect.left() + x + 8.0, rect.center().y),
         Vec2::splat(16.0),
@@ -882,5 +891,40 @@ mod tests {
         push_page_overlay_action(&mut actions, 42, Some(42), Action::OpenHistory);
         assert_eq!(actions.len(), 1);
         assert!(matches!(actions[0], Action::OpenHistory));
+    }
+
+    #[test]
+    fn indent_x_starts_at_4_and_grows_14_per_level_until_saturating() {
+        assert_eq!(indent_x(0, 400.0), 4.0);
+        assert_eq!(indent_x(1, 400.0), 18.0);
+        assert_eq!(indent_x(2, 400.0), 32.0);
+        assert_eq!(indent_x(3, 400.0), 46.0);
+        // Saturates at row_width - 130 instead of growing without bound.
+        assert_eq!(indent_x(100, 400.0), 270.0);
+        assert_eq!(indent_x(14, 200.0), 70.0);
+    }
+
+    #[test]
+    fn indent_x_never_passes_row_width_minus_130_for_wide_rows() {
+        for row_width in [150.0, 200.0, 240.0, 400.0] {
+            for depth in 0..=50 {
+                assert!(
+                    indent_x(depth, row_width) <= row_width - 130.0,
+                    "depth {depth} at width {row_width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indent_x_is_monotonic_non_decreasing_in_depth() {
+        for row_width in [150.0, 200.0, 240.0, 400.0] {
+            let mut previous = indent_x(0, row_width);
+            for depth in 1..=50 {
+                let current = indent_x(depth, row_width);
+                assert!(current >= previous, "depth {depth} at width {row_width}");
+                previous = current;
+            }
+        }
     }
 }
