@@ -4496,6 +4496,7 @@ mod tests {
             title: "Resumo da Ação".into(),
             icon: String::new(),
             snippet: "Pré ação pós".into(),
+            snippet_match: Some((4, 8)),
             block_ord: Some(50),
             match_chars: Some((4, 8)),
         };
@@ -4533,6 +4534,7 @@ mod tests {
             title: "Resumo da Ação".into(),
             icon: String::new(),
             snippet: String::new(),
+            snippet_match: None,
             block_ord: None,
             match_chars: Some((10, 14)),
         };
@@ -4561,6 +4563,7 @@ mod tests {
             title: "Resumo da Ação".into(),
             icon: String::new(),
             snippet: String::new(),
+            snippet_match: None,
             block_ord: Some(999),
             match_chars: Some((2, 5)),
         };
