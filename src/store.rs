@@ -817,18 +817,30 @@ impl Store {
         self.search_with(query, SearchOptions::default(), limit)
     }
 
+    #[allow(dead_code)]
     pub fn search_with(
         &self,
         query: &str,
         options: SearchOptions,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
+        self.search_page(query, options, limit)
+            .map(|(hits, _)| hits)
+    }
+
+    pub fn search_page(
+        &self,
+        query: &str,
+        options: SearchOptions,
+        limit: usize,
+    ) -> Result<(Vec<SearchHit>, bool)> {
         let query = query.trim();
         let pattern = SearchPattern::new(query, options)?;
         if query.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let limit = limit.clamp(1, 200);
+        let collect_limit = limit + 1;
         let mut hits = Vec::new();
         let mut seen = HashSet::new();
         // Titles retain priority over block matches, with one hit per page.
@@ -876,12 +888,19 @@ impl Store {
                     block_ord,
                     match_chars: Some(match_chars),
                 });
-                if hits.len() >= limit {
-                    return Ok(hits);
+                if hits.len() >= collect_limit {
+                    break;
                 }
             }
+            if hits.len() >= collect_limit {
+                break;
+            }
         }
-        Ok(hits)
+        let truncated = hits.len() > limit;
+        if truncated {
+            hits.truncate(limit);
+        }
+        Ok((hits, truncated))
     }
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
@@ -1468,6 +1487,73 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn seed_matching_titles(store: &mut Store, count: usize) {
+        store.conn.execute("DELETE FROM pages", []).unwrap();
+        let now = unix_now();
+        for index in 0..count {
+            store
+                .create_page(None, &format!("Casa {index}"), "", now)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn search_page_reports_truncation_above_limit() {
+        let (mut store, path) = temp_store();
+        seed_matching_titles(&mut store, 60);
+        let (hits, truncated) = store
+            .search_page("casa", SearchOptions::default(), 50)
+            .unwrap();
+        assert_eq!(hits.len(), 50);
+        assert!(truncated);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn search_page_exactly_at_limit_is_not_truncated() {
+        let (mut store, path) = temp_store();
+        seed_matching_titles(&mut store, 50);
+        let (hits, truncated) = store
+            .search_page("casa", SearchOptions::default(), 50)
+            .unwrap();
+        assert_eq!(hits.len(), 50);
+        assert!(!truncated);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn search_page_below_limit_is_not_truncated() {
+        let (mut store, path) = temp_store();
+        seed_matching_titles(&mut store, 3);
+        let (hits, truncated) = store
+            .search_page("casa", SearchOptions::default(), 50)
+            .unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(!truncated);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn search_page_empty_query_or_no_hits_is_not_truncated() {
+        let (mut store, path) = temp_store();
+        seed_matching_titles(&mut store, 3);
+        let (hits, truncated) = store
+            .search_page("   ", SearchOptions::default(), 50)
+            .unwrap();
+        assert!(hits.is_empty());
+        assert!(!truncated);
+        let (hits, truncated) = store
+            .search_page("inexistente", SearchOptions::default(), 50)
+            .unwrap();
+        assert!(hits.is_empty());
+        assert!(!truncated);
         drop(store);
         let _ = std::fs::remove_file(path);
     }
