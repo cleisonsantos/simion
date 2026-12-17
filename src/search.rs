@@ -23,6 +23,7 @@ pub struct SearchState {
     pub error: Option<String>,
     pub query: String,
     pub results: Vec<SearchHit>,
+    pub truncated: bool,
     pub selected: usize,
     pub focus_pending: bool,
     /// Scroll the selected result into view after keyboard navigation.
@@ -34,6 +35,7 @@ pub struct SearchState {
 impl App {
     pub fn search_recent(&mut self) {
         self.search.error = None;
+        self.search.truncated = false;
         let mut pages = self.pages.clone();
         pages.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         self.search.results = pages
@@ -64,18 +66,20 @@ impl App {
             match_case: self.search.match_case,
             whole_word: self.search.whole_word,
         };
-        self.search.results = match self
+        let (results, truncated) = match self
             .store
             .as_ref()
-            .map(|store| store.search_with(&query, options, 50))
+            .map(|store| store.search_page(&query, options, 50))
         {
-            Some(Ok(results)) => results,
+            Some(Ok((results, truncated))) => (results, truncated),
             Some(Err(error)) => {
                 self.search.error = Some(error.to_string());
-                Vec::new()
+                (Vec::new(), false)
             }
-            None => Vec::new(),
+            None => (Vec::new(), false),
         };
+        self.search.results = results;
+        self.search.truncated = truncated;
         self.search.selected = self
             .search
             .selected
@@ -143,6 +147,7 @@ impl App {
         let p = self.palette;
         let width = (ctx.content_rect().width() - 48.0).clamp(320.0, 640.0);
         let results = self.search.results.clone();
+        let truncated = self.search.truncated;
         let selected = self.search.selected;
         let scroll_selected = self.search.scroll_selected;
         let focus_pending = self.search.focus_pending;
@@ -283,11 +288,12 @@ impl App {
                 ui.label(RichText::new("·").size(11.0).color(p.faint));
                 ui.label(RichText::new("Enter abrir").size(11.0).color(p.faint));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(plural(results.len(), "resultado", "resultados"))
-                            .size(11.0)
-                            .color(p.faint),
-                    );
+                    let footer = if truncated {
+                        format!("primeiros {} de mais — refine a busca", results.len())
+                    } else {
+                        plural(results.len(), "resultado", "resultados")
+                    };
+                    ui.label(RichText::new(footer).size(11.0).color(p.faint));
                 });
             });
         });
