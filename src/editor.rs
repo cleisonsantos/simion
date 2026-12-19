@@ -2026,6 +2026,9 @@ impl App {
         while i > 0 {
             i -= 1;
             let block = &self.page.blocks[i];
+            if block.indent > current.indent {
+                continue;
+            }
             if block.kind == BlockKind::Numbered && block.indent == current.indent {
                 number += 1;
             } else {
@@ -7695,6 +7698,81 @@ mod tests {
             assert_eq!(numbered_marker(26, indent), "xxvi.");
             assert_eq!(numbered_marker(27, indent), "xxvii.");
         }
+    }
+
+    #[test]
+    fn numbered_list_continues_after_nested_item() {
+        let mut h = Harness::new(
+            "t",
+            &[
+                (BlockKind::Numbered, "um"),
+                (BlockKind::Numbered, "sub"),
+                (BlockKind::Numbered, "dois"),
+                (BlockKind::Numbered, "tres"),
+                (BlockKind::Numbered, "quatro"),
+            ],
+        );
+        let indents = [0u8, 1, 0, 0, 0];
+        for (block, indent) in h.app.page.blocks.iter_mut().zip(indents) {
+            block.indent = indent;
+        }
+        let numbers: Vec<usize> = (0..h.app.page.blocks.len())
+            .map(|index| h.app.list_number(index))
+            .collect();
+        assert_eq!(numbers, [1, 1, 2, 3, 4]);
+        let markers: Vec<String> = numbers
+            .iter()
+            .zip(indents)
+            .map(|(&number, indent)| numbered_marker(number, indent))
+            .collect();
+        assert_eq!(markers, ["1.", "a.", "2.", "3.", "4."]);
+    }
+
+    #[test]
+    fn nested_numbered_item_starts_at_one_without_inheriting_parent_count() {
+        let mut h = Harness::new(
+            "t",
+            &[
+                (BlockKind::Numbered, "um"),
+                (BlockKind::Numbered, "dois"),
+                (BlockKind::Numbered, "sub"),
+                (BlockKind::Numbered, "tres"),
+                (BlockKind::Numbered, "quatro"),
+            ],
+        );
+        for (block, indent) in h.app.page.blocks.iter_mut().zip([0u8, 0, 1, 0, 0]) {
+            block.indent = indent;
+        }
+        let numbers: Vec<usize> = (0..h.app.page.blocks.len())
+            .map(|index| h.app.list_number(index))
+            .collect();
+        assert_eq!(numbers, [1, 2, 1, 3, 4]);
+        assert_eq!(numbered_marker(numbers[2], 1), "a.");
+    }
+
+    #[test]
+    fn paragraph_between_numbered_items_resets_count() {
+        let h = Harness::new(
+            "t",
+            &[
+                (BlockKind::Numbered, "um"),
+                (BlockKind::Numbered, "dois"),
+                (BlockKind::Paragraph, "quebra"),
+                (BlockKind::Numbered, "outro"),
+            ],
+        );
+        let numbers: Vec<usize> = h
+            .app
+            .page
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.kind == BlockKind::Numbered)
+            .map(|(index, _)| h.app.list_number(index))
+            .collect();
+        assert_eq!(numbers, [1, 2, 1]);
+        let after_paragraph = numbers[2];
+        assert_eq!(numbered_marker(after_paragraph, 0), "1.");
     }
 
     #[test]
