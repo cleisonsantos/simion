@@ -224,7 +224,6 @@ impl App {
                         );
                     }
                 } else {
-                    let mut budget = 500;
                     render_tree(
                         ui,
                         &children,
@@ -237,7 +236,6 @@ impl App {
                         &mut rows,
                         &mut drag_started,
                         actions,
-                        &mut budget,
                     );
                 }
                 if let Some(target) = scroll_target
@@ -495,19 +493,11 @@ fn render_tree(
     rows: &mut Vec<PageRowHit>,
     drag_started: &mut Option<PageId>,
     actions: &mut Vec<Action>,
-    budget: &mut usize,
 ) {
-    if *budget == 0 {
-        return;
-    }
     let Some(ids) = children.get(&parent) else {
         return;
     };
     for id in ids {
-        if *budget == 0 {
-            return;
-        }
-        *budget -= 1;
         let Some(meta) = by_id.get(id) else {
             continue;
         };
@@ -539,15 +529,14 @@ fn render_tree(
                 rows,
                 drag_started,
                 actions,
-                budget,
             );
         }
     }
 }
 
 /// Horizontal offset of a row's content: grows 14 px per depth level but
-/// saturates so the total never exceeds `row_width - 130.0` (for widths
-/// >= 150), always leaving room for the label. Deeper pages are drawn
+/// saturates so the total never exceeds `row_width - 130.0` (for widths of
+/// 150 px or more), always leaving room for the label. Deeper pages are drawn
 /// aligned with the last indented level.
 fn indent_x(depth: usize, row_width: f32) -> f32 {
     let limite = (row_width - 134.0).max(0.0);
