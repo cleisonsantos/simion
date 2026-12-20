@@ -11,7 +11,7 @@ use eframe::egui::{
 
 use crate::app::{Action, App};
 use crate::icons;
-use crate::model::PageId;
+use crate::model::{PageId, PageMeta};
 use crate::theme::{FONT_BODY, FONT_MEDIUM, FONT_SEMIBOLD, Palette, family};
 use crate::ui as widgets;
 
@@ -206,9 +206,7 @@ impl App {
                 }
                 if recent {
                     rows.clear();
-                    let mut ordered: Vec<_> = pages.iter().collect();
-                    ordered.sort_by_key(|page| Reverse(page.updated_at));
-                    for meta in ordered {
+                    for meta in recent_rows(&pages) {
                         page_row(
                             ui,
                             meta,
@@ -839,6 +837,12 @@ fn drop_position(
     }
 }
 
+fn recent_rows(pages: &[PageMeta]) -> Vec<&PageMeta> {
+    let mut ordered: Vec<_> = pages.iter().filter(|page| !page.favorite).collect();
+    ordered.sort_by_key(|page| Reverse(page.updated_at));
+    ordered
+}
+
 fn sibling_index(
     children: &HashMap<Option<PageId>, Vec<PageId>>,
     parent: Option<PageId>,
@@ -903,6 +907,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn meta(id: PageId, favorite: bool, updated_at: i64) -> PageMeta {
+        PageMeta {
+            id,
+            parent: None,
+            title: String::new(),
+            icon: String::new(),
+            favorite,
+            sort: 0,
+            created_at: 0,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn recent_rows_excludes_favorites_and_sorts_by_updated_at_descending() {
+        let pages = vec![
+            meta(1, false, 10),
+            meta(99, true, 1000),
+            meta(2, false, 30),
+            meta(3, false, 20),
+        ];
+        let ids: Vec<_> = recent_rows(&pages).iter().map(|page| page.id).collect();
+        assert_eq!(ids, vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn recent_rows_without_favorites_returns_all_sorted() {
+        let pages = vec![meta(1, false, 10), meta(2, false, 30), meta(3, false, 20)];
+        let ids: Vec<_> = recent_rows(&pages).iter().map(|page| page.id).collect();
+        assert_eq!(ids, vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn recent_rows_with_only_favorites_is_empty() {
+        let pages = vec![meta(1, true, 10), meta(2, true, 30)];
+        assert!(recent_rows(&pages).is_empty());
     }
 
     #[test]
